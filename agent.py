@@ -12,6 +12,7 @@ from datetime import date
 
 from pydantic import BaseModel
 
+import db
 from gemini import post_with_retries
 from tool_schemas import FUNCTION_DECLARATIONS
 from tools import TOOLS
@@ -55,6 +56,12 @@ opportunity names and URLs unchanged. Don't mix scripts (no Cyrillic words in a 
 general_question, answer from general knowledge, tailored to the profile in the result.
 - If the result is empty, say so plainly and suggest a next step (e.g. a broader search).
 - If the result has an "error", explain it simply and say how to fix it.
+- For update_profile: for each entry in "changes", say what changed (field + new value) or why it \
+failed, exactly as in the result; "profile_now" is the true current profile.
+- Never state a fact about the user's data (their skills, saved items, scores...) that isn't in the \
+TOOL RESULT. Don't guess or fill in from general knowledge.
+- If the message asked for several things and the result covers only some, say plainly which part \
+wasn't done and ask the user to send it as a separate message.
 - Short and scannable: plain text for Telegram, short lines or "-" lists, no tables, no headings.
 - When dates matter, mention the deadline and how many days are left if given.
 """
@@ -72,10 +79,13 @@ def _parts(response) -> list[dict]:
     return response.json()["candidates"][0]["content"].get("parts", [])
 
 
-async def _select_tool(message: str) -> tuple[str, dict]:
-    """LLM call 1: forced function call."""
+async def _select_tool(message: str, profile_json: str = "null") -> tuple[str, dict]:
+    """LLM call 1: forced function call. The current profile is included so profile edits can
+    target the right field and correct existing items."""
+    system = (f"Today's date: {date.today().isoformat()}\n\n{SELECTION_PROMPT}\n"
+              f"USER'S CURRENT PROFILE (JSON):\n{profile_json}\n")
     payload = {
-        "systemInstruction": {"parts": [{"text": f"Today's date: {date.today().isoformat()}\n\n{SELECTION_PROMPT}"}]},
+        "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": message}]}],
         "tools": [{"functionDeclarations": FUNCTION_DECLARATIONS}],
         "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
@@ -125,7 +135,8 @@ async def _write_response(message: str, tool: str, args: dict, result: dict) -> 
 
 
 async def run_agent(user_id: str, message: str) -> AgentTurn:
-    tool, args = await _select_tool(message)
+    profile = await db.get_user_profile(user_id)
+    tool, args = await _select_tool(message, profile.model_dump_json() if profile else "null")
     result = await _execute_tool(user_id, tool, args)
     response = await _write_response(message, tool, args, result)
     return AgentTurn(tool=tool, args=args, result=result, response=response)

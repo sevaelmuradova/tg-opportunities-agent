@@ -134,14 +134,19 @@ async def backfill_channel(client, channel: str, user_id: str, bot, days: int = 
         score = result["match"]["relevance_score"]
         if score is None or score < threshold:
             continue
-        if await db.count_match_results(result["opportunity_id"], user_id) > 1:
+        if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
+                                           "backfill", channel, message.id):
             already_seen += 1  # notified before (earlier backfill, live post, or a repost)
             continue
         matches.append((message, result))
 
     for message, result in matches:
-        await send_notification(bot, user_id, message.message, to_bot_entities(message.entities),
-                                channel, message.id, result)
+        try:
+            await send_notification(bot, user_id, message.message, to_bot_entities(message.entities),
+                                    channel, message.id, result)
+        except Exception:  # not delivered -> un-claim, so a later rescore can send it
+            logger.exception("Backfill: notification failed for %s/%s (user %s)", channel, message.id, user_id)
+            await db.release_notification(result["opportunity_id"], user_id)
     logger.info("Backfill %s for user %s: scanned %s, %s matched, %d already seen, %d failed",
                 channel, user_id, _count(len(posts), "post", "posts"), len(matches), already_seen, failed)
     return {"scanned": len(posts), "matched": len(matches), "already_seen": already_seen, "failed": failed}
@@ -210,8 +215,14 @@ class ChannelMonitor:
             logger.info("%s/%s -> #%s score=%s (user %s)", channel, message_id, result["opportunity_id"], score, user_id)
             if score is None or score < self.threshold:
                 continue
-            if await db.count_match_results(result["opportunity_id"], user_id) > 1:
-                continue  # already seen (same post or a repost in another channel): don't notify twice
-            await self.notify(user_id, text, bot_entities, channel, message_id, result)
+            if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
+                                               "live", channel, message_id):
+                continue  # already notified (same post, a repost in another channel, or a backfill)
+            try:
+                await self.notify(user_id, text, bot_entities, channel, message_id, result)
+            except Exception:  # not delivered -> un-claim, so a later rescore/repost can send it
+                logger.exception("Notification failed for %s/%s (user %s)", channel, message_id, user_id)
+                await db.release_notification(result["opportunity_id"], user_id)
+                continue
             sent += 1
         return sent

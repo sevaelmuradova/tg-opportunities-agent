@@ -28,7 +28,8 @@ from models import UserProfile
 
 logger = logging.getLogger(__name__)
 
-EDUCATION, INTERESTS, LOCATION, AGE, GOALS = range(5)
+EDUCATION, INTERESTS, SKILLS, LANGUAGES, LOCATION, AGE, GOALS = range(7)
+SKIP_WORDS = {"skip", "-", "none", "no", "yo'q", "нет"}
 EDUCATION_CHOICES = {
     "high school": "high_school", "gap year": "gap_year", "undergraduate": "undergraduate",
     "masters": "masters", "phd": "phd", "working": "working",
@@ -82,13 +83,24 @@ async def _send(message, text: str, reply_markup=None) -> None:
             await message.reply_text(chunk, reply_markup=markup, disable_web_page_preview=True)
 
 
-def action_keyboard(opp_id: int, state: str | None = None) -> InlineKeyboardMarkup:
-    """[Save] [Dismiss] [Details]; the chosen action is shown as done."""
+# Dismiss reason buttons: label -> code stored in user_actions.notes as "reason:<code>" (db.DISMISS_REASONS).
+DISMISS_REASON_LABELS = {"field": "Not my field", "cost": "Too expensive", "eligibility": "Not eligible",
+                         "known": "Seen it already"}
+
+
+def action_keyboard(opp_id: int, state: str | None = None, ask_reason: bool = False) -> InlineKeyboardMarkup:
+    """[Save] [Dismiss] [Details]; the chosen action is shown as done. ask_reason adds a one-tap
+    'why?' after Dismiss (optional for the user, but it's the most useful feedback for learning)."""
     save = InlineKeyboardButton("✓ Saved" if state == "saved" else "Save",
                                 callback_data="noop" if state == "saved" else f"save:{opp_id}")
     dismiss = InlineKeyboardButton("Dismissed" if state == "dismissed" else "Dismiss",
                                    callback_data="noop" if state == "dismissed" else f"dismiss:{opp_id}")
-    return InlineKeyboardMarkup([[save, dismiss, InlineKeyboardButton("Details", callback_data=f"details:{opp_id}")]])
+    rows = [[save, dismiss, InlineKeyboardButton("Details", callback_data=f"details:{opp_id}")]]
+    if ask_reason:
+        reasons = [InlineKeyboardButton(label, callback_data=f"why:{opp_id}:{code}")
+                   for code, label in DISMISS_REASON_LABELS.items()]
+        rows += [reasons[:2], reasons[2:]]
+    return InlineKeyboardMarkup(rows)
 
 
 def format_opportunity_line(opp: dict) -> str:
@@ -149,47 +161,112 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     keyboard = [["high school", "gap year"], ["undergraduate", "masters"], ["phd", "working"]]
     await update.message.reply_text(
         "Hi! I watch opportunity channels and send you the posts that fit you.\n\n"
-        "Let's set up your profile (5 questions, /cancel to stop).\n\n"
-        "1/5 What's your education level?",
+        "Let's set up your profile (7 questions, /cancel to stop).\n\n"
+        "1/7 What's your education level?",
         reply_markup=ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True),
     )
     return EDUCATION
 
 
+def _split_list(text: str) -> list[str]:
+    """'Python, ML engineering; SQL' -> ['Python', 'ML engineering', 'SQL']; 'skip' -> []."""
+    if text.strip().lower() in SKIP_WORDS:
+        return []
+    return [item.strip() for item in re.split(r"[,;\n]", text) if item.strip()]
+
+
+def _parse_education(text: str) -> str:
+    answer = text.strip().lower()
+    return EDUCATION_CHOICES.get(answer, answer)
+
+
+def _parse_interests(text: str) -> list[str]:
+    if not (items := _split_list(text)):
+        raise ValueError("Please list at least one field, e.g. ML, CS")
+    return items
+
+
+def _parse_age(text: str) -> int:
+    text = text.strip()
+    if not text.isdigit() or not 10 <= int(text) <= 100:
+        raise ValueError("Please send your age as a number, e.g. 19")
+    return int(text)
+
+
+# Each /start answer: profile field -> (label, parser). Used when answering AND when the user later
+# edits that answer message, so both always parse the same way. Parsers raise ValueError if invalid.
+PROFILE_ANSWERS = {
+    "education_level": ("Education", _parse_education),
+    "fields_of_interest": ("Interests", _parse_interests),
+    "skills": ("Skills", _split_list),
+    "languages": ("Languages", _split_list),
+    "location": ("Location", str.strip),
+    "age": ("Age", _parse_age),
+    "goals": ("Goals", str.strip),
+}
+
+
+def _remember_answer(update: Update, context: ContextTypes.DEFAULT_TYPE, field: str) -> None:
+    """Map this message to its profile field, so editing it later updates the profile.
+    Kept in memory (user_data): edits made after a bot restart are ignored."""
+    context.user_data.setdefault("answer_msgs", {})[update.message.message_id] = field
+
+
 async def got_education(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    answer = update.message.text.strip().lower()
-    context.user_data["profile"]["education_level"] = EDUCATION_CHOICES.get(answer, answer)
+    context.user_data["profile"]["education_level"] = _parse_education(update.message.text)
+    _remember_answer(update, context, "education_level")
     await update.message.reply_text(
-        "2/5 What fields interest you? Separate with commas, e.g. ML, NLP, entrepreneurship",
+        "2/7 What fields interest you? Separate with commas, e.g. ML, NLP, entrepreneurship",
         reply_markup=ReplyKeyboardRemove(),
     )
     return INTERESTS
 
 
 async def got_interests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    interests = [item.strip() for item in re.split(r"[,;\n]", update.message.text) if item.strip()]
-    if not interests:
-        await update.message.reply_text("Please list at least one field, e.g. ML, CS")
+    try:
+        context.user_data["profile"]["fields_of_interest"] = _parse_interests(update.message.text)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
         return INTERESTS
-    context.user_data["profile"]["fields_of_interest"] = interests
-    await update.message.reply_text("3/5 Which country do you live in?")
+    _remember_answer(update, context, "fields_of_interest")
+    await update.message.reply_text(
+        "3/7 What are your skills? Separate with commas, e.g. Python, data analysis, public speaking "
+        "(or \"skip\")")
+    return SKILLS
+
+
+async def got_skills(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["profile"]["skills"] = _split_list(update.message.text)
+    _remember_answer(update, context, "skills")
+    await update.message.reply_text(
+        "4/7 Which languages do you speak? Add a level or test score if you have one, e.g. "
+        "Uzbek, Russian, English (IELTS 7)")
+    return LANGUAGES
+
+
+async def got_languages(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["profile"]["languages"] = _split_list(update.message.text)
+    _remember_answer(update, context, "languages")
+    await update.message.reply_text("5/7 Which country do you live in?")
     return LOCATION
 
 
 async def got_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data["profile"]["location"] = update.message.text.strip()
-    await update.message.reply_text("4/5 How old are you?")
+    _remember_answer(update, context, "location")
+    await update.message.reply_text("6/7 How old are you?")
     return AGE
 
 
 async def got_age(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    text = update.message.text.strip()
-    if not text.isdigit() or not 10 <= int(text) <= 100:
-        await update.message.reply_text("Please send your age as a number, e.g. 19")
+    try:
+        context.user_data["profile"]["age"] = _parse_age(update.message.text)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
         return AGE
-    context.user_data["profile"]["age"] = int(text)
+    _remember_answer(update, context, "age")
     await update.message.reply_text(
-        "5/5 What are your goals? One or two sentences, e.g. \"international ML programs and research "
+        "7/7 What are your goals? One or two sentences, e.g. \"international ML programs and research "
         "to strengthen my university applications\""
     )
     return GOALS
@@ -197,20 +274,49 @@ async def got_age(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 async def got_goals(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = _uid(update)
+    _remember_answer(update, context, "goals")
     answers = context.user_data.pop("profile", {})
     existing = await db.get_user_profile(user_id)
-    # Keep settings /start doesn't ask about (skills, languages, fee limits) from an earlier profile.
-    kept = existing.model_dump(include={"skills", "languages", "max_application_fee", "no_fee_preferred"}) \
-        if existing else {"skills": [], "languages": []}
+    # Keep settings /start doesn't ask about (fee limits) from an earlier profile.
+    kept = existing.model_dump(include={"max_application_fee", "no_fee_preferred"}) if existing else {}
     profile = UserProfile(**kept, **answers, goals=update.message.text.strip())
     await db.store_user_profile(user_id, profile)
     await update.message.reply_text(
         f"Saved ✓\n\nEducation: {profile.education_level}\nInterests: {', '.join(profile.fields_of_interest)}\n"
+        f"Skills: {', '.join(profile.skills) or '-'}\nLanguages: {', '.join(profile.languages) or '-'}\n"
         f"Location: {profile.location}\nAge: {profile.age}\nGoals: {profile.goals}\n\n"
         "Next: add channels to watch with /channels. You can also just talk to me, e.g. "
         "\"add Python to my skills\", \"show me ML internships\", \"what deadlines do I have?\""
     )
     return ConversationHandler.END
+
+
+async def edited_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The user edited one of their /start answers: re-parse it and update that profile field.
+    Edits of any other message are ignored (the agent doesn't re-answer edited chat messages)."""
+    message = update.edited_message
+    if message is None or not message.text or not _allowed(update, context):
+        return
+    field = context.user_data.get("answer_msgs", {}).get(message.message_id)
+    if field is None:
+        return
+    label, parse = PROFILE_ANSWERS[field]
+    try:
+        value = parse(message.text)
+    except ValueError as exc:
+        await message.reply_text(f"Not updated. {exc}")
+        return
+
+    in_progress = context.user_data.get("profile")
+    if in_progress is not None and field in in_progress:  # /start still running: saved when it finishes
+        in_progress[field] = value
+    else:
+        profile = await db.get_user_profile(_uid(update))
+        if profile is None:
+            return
+        await db.store_user_profile(_uid(update), profile.model_copy(update={field: value}))
+    shown = ", ".join(value) if isinstance(value, list) else value
+    await message.reply_text(f"Updated ✓ {label}: {shown or '-'}")
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -349,11 +455,18 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await query.answer(result["error"], show_alert=True)
             return
         state = "saved" if kind == "save" else "dismissed"
-        await query.answer("Saved ✓" if kind == "save" else "Dismissed")
-        await query.edit_message_reply_markup(reply_markup=action_keyboard(int(value), state))
+        await query.answer("Saved ✓" if kind == "save" else "Dismissed. Why? (optional)")
+        await query.edit_message_reply_markup(
+            reply_markup=action_keyboard(int(value), state, ask_reason=kind == "dismiss"))
+    elif kind == "why":  # value = "<opp_id>:<reason code>"
+        opp_id, _, reason = value.partition(":")
+        if reason in DISMISS_REASON_LABELS:
+            await db.set_dismiss_reason(int(opp_id), user_id, reason)
+        await query.answer("Thanks, noted. I'll use this to pick better posts.")
+        await query.edit_message_reply_markup(reply_markup=action_keyboard(int(opp_id), "dismissed"))
     elif kind == "details":
         await query.answer()
-        result = await tools.get_opportunity_details(int(value))
+        result = await tools.get_opportunity_details(user_id, int(value), source="button")
         text = result["error"] if "error" in result else format_details(result["opportunity"])
         await _send(query.message, text)
     elif kind == "rmchan":
@@ -428,12 +541,16 @@ def build_application(token: str, allowed_users: set[int] | None = None) -> Appl
         states={
             EDUCATION: [MessageHandler(text_only, got_education)],
             INTERESTS: [MessageHandler(text_only, got_interests)],
+            SKILLS: [MessageHandler(text_only, got_skills)],
+            LANGUAGES: [MessageHandler(text_only, got_languages)],
             LOCATION: [MessageHandler(text_only, got_location)],
             AGE: [MessageHandler(text_only, got_age)],
             GOALS: [MessageHandler(text_only, got_goals)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
     ))
+    # Edits only reach this handler (text_only accepts new messages only), so edits can't crash anything.
+    app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE & filters.TEXT, edited_answer))
     app.add_handler(CommandHandler("channels", channels_cmd))
     app.add_handler(CommandHandler("saved", saved_cmd))
     app.add_handler(CommandHandler("deadlines", deadlines_cmd))

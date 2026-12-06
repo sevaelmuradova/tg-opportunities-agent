@@ -1,5 +1,6 @@
 """Run: python test_bot.py  (offline: fake Telegram objects, temp DB, agent/pipeline stubbed - no API calls)"""
 import asyncio
+import itertools
 import os
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -31,9 +32,13 @@ def check(description: str, ok: bool) -> None:
 # ---------------------------------------------------------------- fake Telegram objects
 
 
+_message_ids = itertools.count(1000)
+
+
 class FakeMessage:
-    def __init__(self, text: str = ""):
+    def __init__(self, text: str = "", message_id: int | None = None):
         self.text = text
+        self.message_id = next(_message_ids) if message_id is None else message_id
         self.reply_text = AsyncMock()
 
     def last_reply(self) -> str:
@@ -47,7 +52,13 @@ def make_update(text: str = "", callback_data: str | None = None):
         query = SimpleNamespace(data=callback_data, message=FakeMessage(), answer=AsyncMock(),
                                 edit_message_reply_markup=AsyncMock(), edit_message_text=AsyncMock())
     return SimpleNamespace(effective_user=SimpleNamespace(id=USER_ID), effective_chat=SimpleNamespace(id=USER_ID),
-                           message=message, callback_query=query)
+                           message=message, edited_message=None, callback_query=query)
+
+
+def make_edit(message_id: int, new_text: str):
+    """The update Telegram sends when the user edits an earlier message: message is None."""
+    return SimpleNamespace(effective_user=SimpleNamespace(id=USER_ID), effective_chat=SimpleNamespace(id=USER_ID),
+                           message=None, edited_message=FakeMessage(new_text, message_id), callback_query=None)
 
 
 def make_context(args=None):
@@ -73,9 +84,15 @@ async def test_start_flow() -> None:
     print("\n===== 1. /start creates a profile =====")
     ctx = make_context()
     state = await bot.start(make_update("/start"), ctx)
-    for handler, answer in [(bot.got_education, "gap year"), (bot.got_interests, "ML, NLP, entrepreneurship"),
-                            (bot.got_location, "Uzbekistan")]:
-        state = await handler(make_update(answer), ctx)
+    steps = [(bot.got_education, "gap year", bot.INTERESTS), (bot.got_interests, "ML, NLP, entrepreneurship", bot.SKILLS),
+             (bot.got_skills, "Python, ML engineering", bot.LANGUAGES),
+             (bot.got_languages, "Uzbek; Russian, English (IELTS 7)", bot.LOCATION), (bot.got_location, "Uzbekistan", bot.AGE)]
+    order_ok, answer_ids = True, {}
+    for handler, answer, next_state in steps:
+        update = make_update(answer)
+        answer_ids[handler.__name__] = update.message.message_id
+        order_ok &= await handler(update, ctx) == next_state
+    check("7 questions in order: education, interests, skills, languages, location, age, goals", order_ok)
     bad_age = make_update("nineteen")
     check("invalid age is asked again", await bot.got_age(bad_age, ctx) == bot.AGE)
     await bot.got_age(make_update("19"), ctx)
@@ -87,6 +104,73 @@ async def test_start_flow() -> None:
     check("answers mapped correctly",
           profile.education_level == "gap_year" and profile.fields_of_interest == ["ML", "NLP", "entrepreneurship"]
           and profile.location == "Uzbekistan" and profile.age == 19)
+    check("skills and languages stored as lists",
+          profile.skills == ["Python", "ML engineering"] and profile.languages == ["Uzbek", "Russian", "English (IELTS 7)"])
+    check("'skip' -> empty skills", bot._split_list("skip") == [] and bot._split_list(" - ") == [])
+
+    # Editing an answer later updates the stored profile (e.g. Telegram turned "8)" into an emoji).
+    edit = make_edit(answer_ids["got_languages"], "Uzbek, Russian, English (IELTS 8.0)")
+    await bot.edited_answer(edit, ctx)
+    profile = await db.get_user_profile(USER)
+    check("edited languages answer -> profile updated",
+          profile.languages == ["Uzbek", "Russian", "English (IELTS 8.0)"])
+    check("...and confirmed", edit.edited_message.last_reply() == "Updated ✓ Languages: Uzbek, Russian, English (IELTS 8.0)")
+    bad = make_edit(answer_ids["got_location"], "")  # empty edit text -> ignored
+    await bot.edited_answer(bad, ctx)
+    check("edit without text -> ignored", bad.edited_message.reply_text.await_count == 0)
+    edit_age = make_edit(next(m for m, f in ctx.user_data["answer_msgs"].items() if f == "age"), "nineteen")
+    await bot.edited_answer(edit_age, ctx)
+    check("invalid edit -> 'Not updated', old value kept",
+          "Not updated" in edit_age.edited_message.last_reply() and (await db.get_user_profile(USER)).age == 19)
+    other = make_edit(424242, "show me ML internships")
+    await bot.edited_answer(other, ctx)
+    check("edit of a non-/start message -> ignored", other.edited_message.reply_text.await_count == 0)
+
+    ctx2 = make_context()  # editing while /start is still running updates the in-progress answers
+    await bot.start(make_update("/start"), ctx2)
+    first_answer = make_update("gap year")
+    await bot.got_education(first_answer, ctx2)
+    await bot.edited_answer(make_edit(first_answer.message.message_id, "undergraduate"), ctx2)
+    check("edit during /start -> in-progress answer updated",
+          ctx2.user_data["profile"]["education_level"] == "undergraduate"
+          and (await db.get_user_profile(USER)).education_level == "gap_year")
+
+
+async def test_update_profile_modes() -> None:
+    print("\n===== 1b. update_profile: add / remove / set on list fields =====")
+    await db.store_user_profile(USER, (await db.get_user_profile(USER)).model_copy(
+        update={"languages": ["Uzbek", "Russian", "English (IELTS 😍"], "skills": []}))
+    one = lambda r: r["changes"][0]  # single-edit shorthand -> one entry in "changes"
+    fixed = await bot.tools.update_profile(USER, field="languages", value="Uzbek, Russian, English (IELTS 8)", mode="set")
+    check("set: replaces the whole list (how a wrong item gets corrected)",
+          one(fixed)["new_value"] == ["Uzbek", "Russian", "English (IELTS 8)"])
+    added = await bot.tools.update_profile(USER, field="languages", value="German, uzbek")
+    check("add (default): appends new items, skips duplicates",
+          one(added)["new_value"][-1] == "German" and len(one(added)["new_value"]) == 4)
+    removed = await bot.tools.update_profile(USER, field="languages", value="german", mode="remove")
+    check("remove: deletes matching items, case-insensitive", "German" not in one(removed)["new_value"])
+    missing = await bot.tools.update_profile(USER, field="skills", value="IELTS 8", mode="remove")
+    check("remove of an item that isn't there -> error with current value",
+          not missing["ok"] and "error" in one(missing) and one(missing)["current_value"] == [])
+    check("remove on a non-list field -> error",
+          not (await bot.tools.update_profile(USER, field="age", value="19", mode="remove"))["ok"])
+    check("scalar field still replaced",
+          one(await bot.tools.update_profile(USER, field="age", value="20"))["new_value"] == 20)
+    await bot.tools.update_profile(USER, field="age", value="19")
+
+    # Several edits in one message (the real request: fix the language AND remove IELTS from skills).
+    await bot.tools.update_profile(USER, field="skills", value="IELTS 8, Python", mode="set")
+    multi = await bot.tools.update_profile(USER, changes=[
+        {"field": "languages", "value": "Uzbek, Russian, English (IELTS 8)", "mode": "set"},
+        {"field": "skills", "value": "IELTS 8", "mode": "remove"},
+        {"field": "age", "value": "twenty"},  # invalid: reported, skipped, others still saved
+    ])
+    stored = await db.get_user_profile(USER)
+    check("multiple changes applied in one call and saved",
+          stored.languages == ["Uzbek", "Russian", "English (IELTS 8)"] and stored.skills == ["Python"])
+    check("a bad change is reported and skipped, the rest still apply",
+          [c["ok"] for c in multi["changes"]] == [True, True, False] and stored.age == 19 and not multi["ok"])
+    check("result includes the true current profile", multi["profile_now"]["skills"] == ["Python"])
 
 
 async def test_channels() -> None:
@@ -164,7 +248,7 @@ async def test_text_to_agent() -> None:
     app = bot.build_application("123:abc")
     handled = lambda upd: [h.callback.__name__ for h in app.handlers[0] if h.check_update(upd)]
     check("new text message -> text_msg", handled(Update(1, message=msg)) == ["text_msg"])
-    check("edited message -> no handler", handled(Update(2, edited_message=msg)) == [])
+    check("edited message -> only edited_answer (never the agent)", handled(Update(2, edited_message=msg)) == ["edited_answer"])
 
     # Network resilience: retries on failed connections, longer timeouts, short log line for blips.
     for name, request in (("bot calls", app.bot.request), ("polling", app.bot._request[0])):
@@ -252,12 +336,25 @@ async def test_callbacks(opp_id: int) -> None:
     await bot.button(details, ctx)
     sent = details.callback_query.message.last_reply()
     check("Details -> full details sent", "Global ML Research Internship 2027" in sent and "https://example.com" in sent)
+    await bot.tools.get_opportunity_details(USER, opp_id)  # the agent's tool, as called from chat
+    check("Details views recorded as feedback (button + chat)",
+          await event_rows(opp_id) == [("details_viewed", "button"), ("details_viewed", "chat")])
 
     dismiss = make_update(callback_data=f"dismiss:{opp_id}")
     await bot.button(dismiss, ctx)
     check("Dismiss -> no longer saved", await db.get_saved_opportunities(USER) == [])
     markup = dismiss.callback_query.edit_message_reply_markup.await_args.kwargs["reply_markup"]
     check("Dismiss button now shows 'Dismissed'", buttons(markup)[1][0] == "Dismissed")
+    check("Dismiss asks why (4 optional reasons)",
+          [b[1] for b in buttons(markup)[3:]] == [f"why:{opp_id}:{c}" for c in ("field", "cost", "eligibility", "known")])
+
+    why = make_update(callback_data=f"why:{opp_id}:cost")
+    await bot.button(why, ctx)
+    check("reason stored on the dismissal", await dismissal_notes(opp_id) == "reason:cost")
+    markup = why.callback_query.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+    check("reason buttons disappear after answering", len(buttons(markup)) == 3 and buttons(markup)[1][0] == "Dismissed")
+    await bot.button(make_update(callback_data=f"why:{opp_id}:bogus"), ctx)
+    check("unknown reason ignored, no crash", await dismissal_notes(opp_id) == "reason:cost")
 
     missing = make_update(callback_data="save:9999")
     await bot.button(missing, ctx)
@@ -295,20 +392,32 @@ async def test_monitor(opp_id: int) -> None:
                                                              "passed_hard_filters": True}), USER)
         return result
 
-    async with db_reset_matches(opp_id):
+    async with db_reset_notified(opp_id):
         with patch("monitor.process_post", AsyncMock(return_value=await fake_pipeline(75))) as pipeline:
             sent = await mon.handle_post("@edugrandsuz", 77, text, entities, markup)
     check("pipeline got expanded text + channel + user", pipeline.await_args.args == (expanded, "@edugrandsuz", USER))
     check("score 75 >= 60 -> notified", sent == 1 and notify.await_count == 1)
     check("notification gets the ORIGINAL text", notify.await_args.args[1] == text)
 
-    async with db_reset_matches(opp_id):
+    check("notification recorded (live, with channel + message id)",
+          await notification_row(opp_id) == ("live", "@edugrandsuz", 77))
+
+    async with db_reset_notified(opp_id):
         with patch("monitor.process_post", AsyncMock(return_value=await fake_pipeline(40))):
             check("score 40 < 60 -> not notified", await mon.handle_post("@EduGrandsUz", 78, text) == 0)
+        with patch("monitor.process_post", AsyncMock(return_value=await fake_pipeline(90))):
+            # scored before (40) but never notified: a rescore that now passes must still be sent
+            check("scored low before, rescored 90 -> notified (the Livops case)",
+                  await mon.handle_post("@EduGrandsUz", 79, text) == 1)
+            check("already notified -> not notified again", await mon.handle_post("@EduGrandsUz", 80, text) == 0)
 
-    with patch("monitor.process_post", AsyncMock(return_value=await fake_pipeline(90))):
-        # no reset: this is the 2nd match row for the opportunity -> a repost / already seen
-        check("already-seen opportunity -> not notified again", await mon.handle_post("@EduGrandsUz", 79, text) == 0)
+    async with db_reset_notified(opp_id):
+        failing = monitor.ChannelMonitor(1, "0" * 32, None, notify=AsyncMock(side_effect=RuntimeError("Telegram down")),
+                                         threshold=60, session=StringSession())
+        with patch("monitor.process_post", AsyncMock(return_value=await fake_pipeline(90))):
+            check("send fails -> not counted, no crash", await failing.handle_post("@EduGrandsUz", 81, text) == 0)
+            check("...and un-claimed, so it can be sent later", not await db.was_notified(opp_id, USER))
+            check("...later delivery works", await mon.handle_post("@EduGrandsUz", 82, text) == 1)
     check("channel nobody monitors -> ignored", await mon.handle_post("@RandomChannel", 1, text) == 0)
 
 
@@ -391,21 +500,54 @@ async def test_backfill() -> None:
         check("days=3 -> only the 1-day-old post; already seen -> nothing sent",
               events == [] and counts == {"scanned": 1, "matched": 0, "already_seen": 1, "failed": 0})
 
+        check("backfill notifications recorded with source 'backfill'",
+              await notification_row(opp_ids["AI Olympiad"]) == ("backfill", "@EduGrandsUz", 105))
+
+        events.clear()
+        scores["Nursing scholarship"] = 80  # e.g. the user improved their profile, then re-added the channel
+        counts = await monitor.backfill_channel(FakeClient(posts), "@EduGrandsUz", USER, fake_bot)
+        check("re-scan: post that scored 40 before and now 80 -> notified; others not repeated",
+              events == [("notify", 103)] and counts["already_seen"] == 2)
+
         events.clear()
         pipeline.reset_mock()
         await monitor.backfill_channel(FakeClient(posts), "@EduGrandsUz", "999", fake_bot)
         check("user without a profile -> nothing processed, nothing sent", pipeline.await_count == 0 and events == [])
 
 
-class db_reset_matches:
-    """Clear match_results for an opportunity so each monitor case starts as 'first time seen'."""
+async def event_rows(opp_id: int):
+    import aiosqlite
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        async with conn.execute("SELECT event, detail FROM interaction_events WHERE opportunity_id = ? AND user_id = ? "
+                                "ORDER BY id", (opp_id, USER)) as cur:
+            return [tuple(r) for r in await cur.fetchall()]
+
+
+async def dismissal_notes(opp_id: int):
+    import aiosqlite
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        async with conn.execute("SELECT notes FROM user_actions WHERE opportunity_id = ? AND user_id = ? "
+                                "AND action = 'dismissed' ORDER BY id DESC LIMIT 1", (opp_id, USER)) as cur:
+            return (await cur.fetchone())[0]
+
+
+async def notification_row(opp_id: int):
+    import aiosqlite
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        async with conn.execute("SELECT source, channel_username, message_id FROM notifications "
+                                "WHERE opportunity_id = ? AND user_id = ?", (opp_id, USER)) as cur:
+            return await cur.fetchone()
+
+
+class db_reset_notified:
+    """Clear notifications for an opportunity so each monitor case starts as 'never notified'."""
     def __init__(self, opp_id: int):
         self.opp_id = opp_id
 
     async def __aenter__(self):
         import aiosqlite
         async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
-            await conn.execute("DELETE FROM match_results WHERE opportunity_id = ?", (self.opp_id,))
+            await conn.execute("DELETE FROM notifications WHERE opportunity_id = ?", (self.opp_id,))
             await conn.commit()
 
     async def __aexit__(self, *exc):
@@ -415,6 +557,7 @@ class db_reset_matches:
 async def main() -> None:
     await db.init_db()
     await test_start_flow()
+    await test_update_profile_modes()
     await test_channels()
     await test_text_to_agent()
     opp_id = await seed_opportunity()

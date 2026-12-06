@@ -3,6 +3,7 @@
 Every tool takes user_id first (injected by the agent, never chosen by the model) and returns a
 JSON-serializable dict. Problems are returned as {"error": "..."} so the agent can explain them.
 """
+import re
 from datetime import date
 
 from pydantic import ValidationError
@@ -67,11 +68,13 @@ async def get_deadlines(user_id: str, days: int = 7) -> dict:
     return {"today": today.isoformat(), "days": days, "count": len(items), "opportunities": items}
 
 
-async def get_opportunity_details(opportunity_id: int) -> dict:
+async def get_opportunity_details(user_id: str, opportunity_id: int, source: str = "chat") -> dict:
+    """source = how the user asked ('chat' via the agent, 'button' via Details); recorded as feedback."""
     try:
         opp = await _require_opportunity(opportunity_id)
     except LookupError as exc:
         return {"error": str(exc)}
+    await db.record_event(opp["id"], user_id, "details_viewed", source)
     opp.pop("raw_text", None)  # the structured fields already cover it; keeps the prompt small
     return {"opportunity": opp}
 
@@ -94,31 +97,76 @@ async def dismiss_opportunity(user_id: str, opportunity_id: int) -> dict:
     return await _record(user_id, opportunity_id, "dismissed")
 
 
-async def update_profile(user_id: str, field: str, value: str) -> dict:
-    profile = await db.get_user_profile(user_id)
-    if profile is None:
-        return {"error": f"No profile stored for user '{user_id}'"}
-    if field not in UserProfile.model_fields:
-        return {"error": f"Unknown profile field '{field}'", "allowed_fields": list(UserProfile.model_fields)}
+def _items(value: str) -> list[str]:
+    """'Uzbek, Russian; English (IELTS 8)' -> ['Uzbek', 'Russian', 'English (IELTS 8)']."""
+    return [item.strip() for item in re.split(r"[,;\n]", value) if item.strip()]
 
-    data = profile.model_dump()
-    value = value.strip()
+
+def _apply_change(data: dict, field: str, value: str, mode: str) -> tuple[str | None, str | None]:
+    """Apply one edit to the profile dict in place. Returns (error, note); both None = applied."""
+    if field not in UserProfile.model_fields:
+        return f"Unknown profile field '{field}' (allowed: {', '.join(UserProfile.model_fields)})", None
     if field in LIST_PROFILE_FIELDS:
-        if value.lower() in (item.lower() for item in data[field]):
-            return {"ok": True, "unchanged": True, "field": field, "value": data[field],
-                    "note": f"'{value}' was already there"}
-        data[field] = [*data[field], value]
+        current, items = data[field], _items(value)
+        if mode == "set":
+            data[field] = items
+        elif mode == "remove":
+            wanted = {i.lower() for i in items}
+            data[field] = [c for c in current if c.lower() not in wanted]
+            if len(data[field]) == len(current):
+                return f"None of {items} is in {field}", None
+        else:  # add
+            new = [i for i in items if i.lower() not in {c.lower() for c in current}]
+            if not new:
+                return None, f"{items} already there, nothing added"
+            data[field] = [*current, *new]
+    elif mode == "remove":
+        return f"'{field}' isn't a list; send the new value instead", None
     elif field == "max_application_fee" and value.lower() in NONE_WORDS:
         data[field] = None
     else:
         data[field] = value  # Pydantic converts "20" -> 20, "true" -> True, "15.5" -> 15.5
+    return None, None
 
-    try:
-        updated = UserProfile.model_validate(data)
-    except ValidationError as exc:
-        return {"error": f"Invalid value for {field}: {exc.errors()[0]['msg']}"}
-    await db.store_user_profile(user_id, updated)
-    return {"ok": True, "field": field, "old_value": getattr(profile, field), "new_value": getattr(updated, field)}
+
+async def update_profile(user_id: str, changes: list[dict] | None = None, field: str | None = None,
+                         value: str | None = None, mode: str = "add") -> dict:
+    """Apply one or more profile edits in order and save them together. `changes` items are
+    {field, value, mode}; field/value/mode is the single-edit shorthand. List fields (fields_of_interest,
+    skills, languages): mode 'add' appends comma-separated items, 'remove' deletes matching items
+    (case-insensitive), 'set' replaces the whole list (how a wrong item gets corrected). Other fields
+    are replaced. A failing change is reported and skipped; the rest still apply. The result includes
+    the whole profile afterwards, so the reply never has to guess current values."""
+    if changes is None:
+        if field is None:
+            return {"error": "No changes given"}
+        changes = [{"field": field, "value": value or "", "mode": mode}]
+    profile = await db.get_user_profile(user_id)
+    if profile is None:
+        return {"error": f"No profile stored for user '{user_id}'"}
+
+    data, results = profile.model_dump(), []
+    for change in changes:
+        f, m = change.get("field"), change.get("mode") or "add"
+        v = str(change.get("value") or "").strip()
+        before = data.get(f)
+        error, note = _apply_change(data, f, v, m)
+        if error is None:
+            try:
+                data = UserProfile.model_validate(data).model_dump()
+            except ValidationError as exc:
+                data[f] = before
+                error = f"Invalid value for {f}: {exc.errors()[0]['msg']}"
+        if error:
+            results.append({"field": f, "mode": m, "ok": False, "error": error, "current_value": before})
+        else:
+            results.append({"field": f, "mode": m, "ok": True, "old_value": before, "new_value": data[f],
+                            **({"note": note} if note else {})})
+
+    updated = UserProfile.model_validate(data)
+    if updated != profile:
+        await db.store_user_profile(user_id, updated)
+    return {"ok": all(r["ok"] for r in results), "changes": results, "profile_now": updated.model_dump()}
 
 
 async def general_question(user_id: str, question: str) -> dict:

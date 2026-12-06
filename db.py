@@ -79,6 +79,31 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- One row per opportunity the user was notified about. "Seen before" means "notified", not "scored":
+-- a post that scored low once can still be sent after a rescore. Also the base for learning from
+-- feedback: notified + no action = ignored.
+CREATE TABLE IF NOT EXISTS notifications (
+    id               INTEGER PRIMARY KEY,
+    opportunity_id   INTEGER REFERENCES opportunities(id),
+    user_id          TEXT,
+    match_result_id  INTEGER REFERENCES match_results(id),
+    source           TEXT CHECK (source IN ('live', 'backfill')),
+    channel_username TEXT,
+    message_id       INTEGER,
+    created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, opportunity_id)
+);
+
+-- Feedback events that aren't a saved/dismissed state: e.g. 'details_viewed' (detail = 'button' | 'chat').
+CREATE TABLE IF NOT EXISTS interaction_events (
+    id             INTEGER PRIMARY KEY,
+    opportunity_id INTEGER REFERENCES opportunities(id),
+    user_id        TEXT,
+    event          TEXT CHECK (event IN ('details_viewed')),
+    detail         TEXT,
+    created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS monitored_channels (
     id               INTEGER PRIMARY KEY,
     user_id          TEXT,
@@ -393,11 +418,65 @@ async def get_channel_subscribers(channel_username: str) -> list[str]:
             return [row["user_id"] for row in await cur.fetchall()]
 
 
-async def count_match_results(opportunity_id: int, user_id: str) -> int:
-    """How many times this opportunity was scored for the user (>1 = seen before, e.g. a repost)."""
+# ---------------------------------------------------------------- notifications + feedback events
+
+DISMISS_REASONS = ("field", "cost", "eligibility", "known")  # not my field / too expensive / not eligible / seen it
+
+
+async def claim_notification(opportunity_id: int, user_id: str, match_result_id: int | None, source: str,
+                             channel_username: str | None = None, message_id: int | None = None) -> bool:
+    """Reserve the right to notify this user about this opportunity. True = go ahead and send;
+    False = already notified (a repost, a re-scan, or the live monitor and a backfill racing).
+    Call release_notification() if sending then fails, so it can be retried later."""
+    async with _connect() as db:
+        cur = await db.execute(
+            """
+            INSERT INTO notifications (opportunity_id, user_id, match_result_id, source, channel_username, message_id)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+            """,
+            (opportunity_id, user_id, match_result_id, source, channel_username, message_id),
+        )
+        await db.commit()
+        return cur.rowcount == 1
+
+
+async def release_notification(opportunity_id: int, user_id: str) -> None:
+    async with _connect() as db:
+        await db.execute("DELETE FROM notifications WHERE opportunity_id = ? AND user_id = ?", (opportunity_id, user_id))
+        await db.commit()
+
+
+async def was_notified(opportunity_id: int, user_id: str) -> bool:
     async with _connect() as db:
         async with db.execute(
-            "SELECT COUNT(*) AS n FROM match_results WHERE opportunity_id = ? AND user_id = ?",
-            (opportunity_id, user_id),
+            "SELECT 1 FROM notifications WHERE opportunity_id = ? AND user_id = ?", (opportunity_id, user_id)
         ) as cur:
-            return (await cur.fetchone())["n"]
+            return await cur.fetchone() is not None
+
+
+async def record_event(opportunity_id: int, user_id: str, event: str, detail: str | None = None) -> int:
+    """event must be 'details_viewed' (CHECK constraint)."""
+    async with _connect() as db:
+        cur = await db.execute(
+            "INSERT INTO interaction_events (opportunity_id, user_id, event, detail) VALUES (?, ?, ?, ?)",
+            (opportunity_id, user_id, event, detail),
+        )
+        await db.commit()
+        return cur.lastrowid
+
+
+async def set_dismiss_reason(opportunity_id: int, user_id: str, reason: str) -> bool:
+    """Store why the user dismissed it, on their most recent 'dismissed' action. False if there is none."""
+    if reason not in DISMISS_REASONS:
+        raise ValueError(f"Unknown dismiss reason {reason!r}")
+    async with _connect() as db:
+        cur = await db.execute(
+            """
+            UPDATE user_actions SET notes = ?
+            WHERE id = (SELECT MAX(id) FROM user_actions
+                        WHERE opportunity_id = ? AND user_id = ? AND action = 'dismissed')
+            """,
+            (f"reason:{reason}", opportunity_id, user_id),
+        )
+        await db.commit()
+        return cur.rowcount == 1

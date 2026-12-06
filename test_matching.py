@@ -2,7 +2,7 @@
 import asyncio
 from datetime import date
 
-from matcher import match_opportunity
+from matcher import hard_filter, match_opportunity, user_country
 from models import MatchResult, OpportunityData
 from my_profile import MY_PROFILE
 
@@ -125,8 +125,37 @@ CASES = [
 ]
 
 
+def per_user_filter_checks() -> list[tuple[str, bool]]:
+    """Offline (no API): hard filters use the user's own location and education level."""
+    def fails(opp, **profile) -> list[str]:
+        return [f.split(":")[0] for f in hard_filter(opp, MY_PROFILE.model_copy(update=profile))]
+
+    kz_only = make_opp(eligible_countries=["Kazakhstan"])
+    eu_only = make_opp(eligible_countries=["EU citizens"])
+    enrolled_only = make_opp(eligibility_requirements="Applicants must submit a proof of enrollment.")
+    return [
+        ("location spellings: \"O'zbekiston\", 'Tashkent, Uzbekistan' -> uzbekistan",
+         user_country("O'zbekiston") == user_country("Tashkent, Uzbekistan") == "uzbekistan"),
+        ("Kazakhstan-only: rejected for Uzbekistan", fails(kz_only, location="Uzbekistan") == ["country_excluded"]),
+        ("Kazakhstan-only: kept for a user in Kazakhstan", fails(kz_only, location="Kazakhstan") == []),
+        ("EU-only: rejected for Uzbekistan, kept for Germany",
+         fails(eu_only, location="Uzbekistan") == ["country_excluded"] and fails(eu_only, location="Germany") == []),
+        ("unknown location (a city) -> never country-rejected", fails(eu_only, location="Tashkent") == []),
+        ("proof of enrollment: rejected for gap year", fails(enrolled_only) == ["education_hard_reject"]),
+        ("proof of enrollment: kept for an undergraduate",
+         fails(enrolled_only, education_level="undergraduate") == []),
+        ("'Gap year' spelling variant still recognised",
+         fails(enrolled_only, education_level="Gap year") == ["education_hard_reject"]),
+    ]
+
+
 async def main() -> None:
     passed = total = 0
+    print("\n===== 0. per-user hard filters (offline) =====")
+    for description, ok in per_user_filter_checks():
+        passed += ok
+        total += 1
+        print(f"  {'PASS' if ok else 'FAIL'}  {description}")
     for name, opp, checks in CASES:  # sequential: gentler on the free-tier rate limit
         result: MatchResult = await match_opportunity(opp, MY_PROFILE)
         print(f"\n===== {name} =====")

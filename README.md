@@ -65,7 +65,7 @@ private and never share it.
 
 ### 5. Add channels
 Open your bot in Telegram:
-1. Send `/start` and answer the 5 profile questions.
+1. Send `/start` and answer the 7 profile questions.
 2. Send `/channels`, then send a channel username such as `@EduGrandsUz` (or a `t.me/...` link).
    Your account joins the channel so it receives new posts. Remove a channel with the button
    under `/channels`.

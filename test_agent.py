@@ -109,7 +109,8 @@ CASES = [
     ]),
     ("add forensics to my interests", [
         ENGLISH,
-        ("tool = update_profile(fields_of_interest)", lambda t: t.tool == "update_profile" and t.args.get("field") == "fields_of_interest"),
+        ("tool = update_profile(fields_of_interest)", lambda t: t.tool == "update_profile"
+         and [c.get("field") for c in t.args.get("changes", [])] == ["fields_of_interest"]),
         ("profile updated", lambda t: t.result.get("ok") is True),
     ]),
     ("@Abror1600 can you check posts from that channel and see what's relevant to my profile?", [
@@ -118,6 +119,17 @@ CASES = [
          lambda t: t.tool == "search_opportunities" and (t.args.get("channel") or "").lstrip("@").lower() == "abror1600"),
         ("only #2 (the @Abror1600 post)", lambda t: ids_in(t.result) == [2]),
         ("reply mentions #2", lambda t: re.search(r"#\s?2\b", t.response) is not None),
+    ]),
+    ("hey, can u edit my ielts score to 8 i accidently wrote an emoji instead of '8' and remove IELTS 8 from my skills", [
+        ENGLISH,
+        ("tool = update_profile with both changes", lambda t: t.tool == "update_profile" and t.result.get("ok") is True
+         and {c["field"] for c in t.result.get("changes", [])} == {"languages", "skills"}),
+        ("languages: emoji fixed to IELTS 8, Uzbek + Russian kept",
+         lambda t: (v := t.result["profile_now"]["languages"]) and not any("😍" in i for i in v)
+         and any("8" in i and "ielts" in i.lower() for i in v) and {"uzbek", "russian"} <= {i.lower() for i in v}),
+        ("skills: IELTS removed, real skills kept",
+         lambda t: (v := t.result["profile_now"]["skills"]) and "IELTS 8" not in v and "Python" in v),
+        ("reply invents no skills", lambda t: not any(w in t.response for w in ("SQL", "Data Analysis"))),
     ]),
     ("what's good for gap year students?", [
         ENGLISH,
@@ -129,7 +141,10 @@ CASES = [
 
 async def main() -> None:
     await db.init_db()
-    await db.store_user_profile(USER, MY_PROFILE)
+    # The emoji reproduces a real bug: Telegram turned "IELTS 8)" into "IELTS 😍" during /start.
+    # Reproduces a real case: "IELTS 8)" became an emoji in /start, and "IELTS 8" landed in skills.
+    await db.store_user_profile(USER, MY_PROFILE.model_copy(update={
+        "languages": ["Uzbek", "Russian", "English (IELTS 😍"], "skills": [*MY_PROFILE.skills, "IELTS 8"]}))
     for opportunity, match in SEED:
         channel = "@Abror1600" if opportunity.title.startswith("NLP") else "@EduGrandsUz"
         opp_id = await db.store_opportunity(opportunity, f"seed: {opportunity.title}", channel)

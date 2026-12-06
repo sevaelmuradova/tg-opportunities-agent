@@ -18,3 +18,6 @@ research_notes/
 # Telethon login session = full access to your Telegram account. Never commit.
 *.session
 *.session-journal
+
+# planning notes, kept local
+docs/ROADMAP.md

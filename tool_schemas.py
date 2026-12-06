@@ -100,19 +100,37 @@ FUNCTION_DECLARATIONS = [
     },
     {
         "name": "update_profile",
-        "description": "Change one field of the user's profile. For list fields (fields_of_interest, "
-        "skills, languages) the value is ADDED to the list; other fields are replaced.",
+        "description": "Change the user's profile (current values are in the system prompt). Put EVERY change "
+        "the message asks for into `changes` (e.g. fix one item and remove another = 2 changes). Pick the "
+        "field that matches the meaning: test scores like IELTS/TOEFL belong to languages, not skills.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "field": {"type": "STRING", "enum": PROFILE_FIELDS},
-                "value": {
-                    "type": "STRING",
-                    "description": "The new value / item to add, in English, e.g. 'forensics', "
-                    "'Kazakhstan', '20'. For max_application_fee a USD number or 'none' for no limit.",
+                "changes": {
+                    "type": "ARRAY",
+                    "description": "One entry per change, applied in order.",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "field": {"type": "STRING", "enum": PROFILE_FIELDS},
+                            "value": {
+                                "type": "STRING",
+                                "description": "In English, e.g. 'forensics', 'Kazakhstan', '20'. For list fields, "
+                                "comma-separated items; with mode 'set' the COMPLETE corrected list (keep the items "
+                                "that stay). For max_application_fee a USD number or 'none' for no limit.",
+                            },
+                            "mode": {
+                                "type": "STRING",
+                                "enum": ["add", "remove", "set"],
+                                "description": "List fields only. 'add' (default) appends; 'remove' deletes the "
+                                "given items; 'set' replaces the whole list: use it to correct an existing item.",
+                            },
+                        },
+                        "required": ["field", "value"],
+                    },
                 },
             },
-            "required": ["field", "value"],
+            "required": ["changes"],
         },
     },
     {
