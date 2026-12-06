@@ -277,7 +277,7 @@ latest_action AS (           -- the user's most recent action (saved/dismissed/.
                   WHERE opportunity_id = a.opportunity_id AND user_id = :user_id)
 )
 SELECT o.id, o.title, o.type, o.deadline_raw, o.deadline_parsed, o.country, o.apply_url,
-       o.application_fee, o.summary, o.eligible_fields,
+       o.application_fee, o.summary, o.eligible_fields, o.source_channel,
        lm.relevance_score, lm.education_flag, la.action AS user_action
 FROM opportunities o
 JOIN latest_match lm ON lm.opportunity_id = o.id
@@ -285,6 +285,7 @@ LEFT JOIN latest_action la ON la.opportunity_id = o.id
 WHERE lm.relevance_score >= :min_score          -- NULL (failed hard filters) never matches
   AND (la.action IS NULL OR la.action != 'dismissed')
   AND (:type IS NULL OR o.type = :type)
+  AND (:channel IS NULL OR o.source_channel = :channel COLLATE NOCASE)
   AND ({keyword_clause})
 ORDER BY lm.relevance_score DESC, o.deadline_parsed
 LIMIT :limit
@@ -302,12 +303,21 @@ def _search_terms(query: str) -> list[str]:
     return [t for t in terms if t]
 
 
+def normalize_channel(channel: str | None) -> str | None:
+    """'Abror1600', '@abror1600 ' -> '@Abror1600'-style username with a leading '@' (None/'' -> None)."""
+    channel = (channel or "").strip().lstrip("@")
+    return f"@{channel}" if channel else None
+
+
 async def search_opportunities(
-    user_id: str, query: str, type: str | None = None, min_score: int = 50, limit: int = 5
+    user_id: str, query: str, type: str | None = None, min_score: int = 50, limit: int = 5,
+    channel: str | None = None,
 ) -> list[dict]:
     """Opportunities matching ANY keyword (case-insensitive) in title/summary/fields/etc.,
-    scored >= min_score for this user, not dismissed, best score first. Empty query = no keyword filter."""
-    params: dict = {"user_id": user_id, "type": type, "min_score": min_score, "limit": limit}
+    scored >= min_score for this user, not dismissed, best score first. Empty query = no keyword filter.
+    channel (e.g. '@EduGrandsUz', case-insensitive) limits results to posts from that channel."""
+    params: dict = {"user_id": user_id, "type": type, "min_score": min_score, "limit": limit,
+                    "channel": normalize_channel(channel)}
     clauses = []
     for i, term in enumerate(_search_terms(query)):
         params[f"t{i}"] = f"%{term}%"
@@ -316,6 +326,16 @@ async def search_opportunities(
     async with _connect() as db:
         async with db.execute(sql, params) as cur:
             return [_row_to_dict(row) for row in await cur.fetchall()]
+
+
+async def count_channel_opportunities(channel: str) -> int:
+    """How many posts from this channel have been processed and stored (any score)."""
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT COUNT(*) AS n FROM opportunities WHERE source_channel = ? COLLATE NOCASE",
+            (normalize_channel(channel),),
+        ) as cur:
+            return (await cur.fetchone())["n"]
 
 
 # ---------------------------------------------------------------- Layer 5: monitored channels

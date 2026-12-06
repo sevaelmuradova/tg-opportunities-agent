@@ -6,7 +6,9 @@ monitoring that channel -> notify via the bot when relevance_score >= threshold.
 Telethon only receives posts from channels the account has joined, so the monitor joins every
 monitored channel (on startup and when a channel is added via /channels).
 """
+import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
 
 from telegram import MessageEntity
@@ -16,9 +18,13 @@ from telethon.tl import types as tl
 from telethon.tl.functions.channels import JoinChannelRequest
 
 import db
+from bot import send_notification  # bot.py never imports monitor.py, so no import cycle
 from pipeline import process_post
 
 logger = logging.getLogger(__name__)
+
+BACKFILL_LIMIT = 200  # max posts fetched per backfill
+BACKFILL_DELAY = 0.5  # seconds between pipeline calls, to go easy on Gemini's free tier
 
 # notify(user_id, post_text, post_entities, channel_username, message_id, pipeline_result)
 Notifier = Callable[[str, str, list[MessageEntity], str, int, dict], Awaitable[None]]
@@ -89,6 +95,58 @@ def to_bot_entities(entities: list | None) -> list[MessageEntity]:
     return result
 
 
+def _count(n: int, singular: str, plural: str) -> str:
+    return f"{n} {singular if n == 1 else plural}"
+
+
+async def backfill_channel(client, channel: str, user_id: str, bot, days: int = 30, threshold: int = 60) -> dict:
+    """Fetch posts from the last `days` days and run each through the pipeline.
+
+    Silent for the user apart from the results: sends a notification (same format as live ones) for
+    every post scoring >= threshold that the user hasn't seen before. Progress goes to the log only.
+    Returns the counts.
+    """
+    if await db.get_user_profile(user_id) is None:
+        logger.info("Backfill %s skipped for user %s: no profile yet", channel, user_id)
+        return {"scanned": 0, "matched": 0, "already_seen": 0, "failed": 0}
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+    posts = []
+    async for message in client.iter_messages(channel, limit=BACKFILL_LIMIT, offset_date=now):
+        if message.date < cutoff:
+            break  # newest first: everything after this one is older too
+        if message.message:  # skip media-only (and service) posts, like the live monitor
+            posts.append(message)
+    posts.reverse()  # oldest first, so notifications arrive in posting order
+
+    matches, already_seen, failed = [], 0, 0
+    for i, message in enumerate(posts):
+        if i:
+            await asyncio.sleep(BACKFILL_DELAY)
+        llm_text = expand_links(message.message, message.entities, message.reply_markup)
+        try:
+            result = await process_post(llm_text, channel, user_id)
+        except Exception:  # Gemini down, bad output, ... -> skip this post, keep going
+            logger.exception("Backfill: pipeline failed for %s/%s (user %s)", channel, message.id, user_id)
+            failed += 1
+            continue
+        score = result["match"]["relevance_score"]
+        if score is None or score < threshold:
+            continue
+        if await db.count_match_results(result["opportunity_id"], user_id) > 1:
+            already_seen += 1  # notified before (earlier backfill, live post, or a repost)
+            continue
+        matches.append((message, result))
+
+    for message, result in matches:
+        await send_notification(bot, user_id, message.message, to_bot_entities(message.entities),
+                                channel, message.id, result)
+    logger.info("Backfill %s for user %s: scanned %s, %s matched, %d already seen, %d failed",
+                channel, user_id, _count(len(posts), "post", "posts"), len(matches), already_seen, failed)
+    return {"scanned": len(posts), "matched": len(matches), "already_seen": already_seen, "failed": failed}
+
+
 class ChannelMonitor:
     def __init__(self, api_id: int, api_hash: str, phone: str | None, notify: Notifier,
                  threshold: int = 60, session="monitor"):
@@ -116,6 +174,10 @@ class ChannelMonitor:
         except Exception as exc:  # invalid/private channel, flood wait, ...
             logger.warning("Could not join %s: %s", channel_username, exc)
             return False
+
+    async def backfill(self, channel_username: str, user_id: str, bot, days: int = 30) -> dict:
+        """Scan the channel's recent posts for one user (called when they add the channel)."""
+        return await backfill_channel(self.client, channel_username, user_id, bot, days, self.threshold)
 
     async def _on_new_message(self, event) -> None:
         chat = await event.get_chat()

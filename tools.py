@@ -17,7 +17,7 @@ NONE_WORDS = {"none", "null", "no limit", "unlimited", ""}
 def _brief(opp: dict) -> dict:
     """The fields worth showing in a list view."""
     keys = ("id", "title", "type", "deadline_raw", "deadline_parsed", "country", "application_fee",
-            "summary", "apply_url", "relevance_score", "education_flag", "saved_notes")
+            "summary", "apply_url", "source_channel", "relevance_score", "education_flag", "saved_notes")
     return {k: opp[k] for k in keys if opp.get(k) is not None}
 
 
@@ -28,10 +28,26 @@ async def _require_opportunity(opportunity_id: int) -> dict:
     return opp
 
 
-async def search_opportunities(user_id: str, query: str = "", type: str | None = None, min_score: int = 50) -> dict:
-    results = await db.search_opportunities(user_id, query or "", type, int(min_score))
-    return {"query": query, "type": type, "min_score": min_score,
-            "count": len(results), "opportunities": [_brief(o) for o in results]}
+async def search_opportunities(user_id: str, query: str = "", type: str | None = None, min_score: int = 50,
+                               channel: str | None = None) -> dict:
+    channel = db.normalize_channel(channel)
+    results = await db.search_opportunities(user_id, query or "", type, int(min_score), channel=channel)
+    out = {"query": query, "type": type, "min_score": min_score,
+           "count": len(results), "opportunities": [_brief(o) for o in results]}
+    if channel:
+        # Only already-processed posts are searchable. Spell out which case this is, so the reply
+        # can't confuse "nothing relevant" with "nothing from this channel has been scanned yet".
+        stored = await db.count_channel_opportunities(channel)
+        if not stored:
+            note = (f"No posts from {channel} have been processed yet. Chat can't fetch channel history; "
+                    "re-adding the channel in /channels scans its last 30 days (takes a few minutes).")
+        elif not results:
+            note = (f"{stored} posts from {channel} have been processed, but none scored {min_score} or "
+                    "more for this user's profile (or they were dismissed).")
+        else:
+            note = f"Searched the {stored} processed posts from {channel}."
+        out |= {"channel": channel, "channel_posts_stored": stored, "note": note}
+    return out
 
 
 async def get_saved(user_id: str) -> dict:

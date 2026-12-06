@@ -2,10 +2,12 @@
 import asyncio
 import os
 import tempfile
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from telegram import InlineKeyboardMarkup, MessageEntity
+from telegram import Chat, InlineKeyboardMarkup, Message, MessageEntity, Update, User
+from telegram.error import TimedOut
 from telegram.ext import ConversationHandler
 from telethon.helpers import add_surrogate
 from telethon.sessions import StringSession
@@ -49,8 +51,15 @@ def make_update(text: str = "", callback_data: str | None = None):
 
 
 def make_context(args=None):
-    return SimpleNamespace(user_data={}, args=args or [], bot=AsyncMock(),
-                           application=SimpleNamespace(bot_data={"allowed_users": set()}))
+    tasks = []  # background tasks started via application.create_task; tests await them
+
+    def create_task(coro, *args, **kwargs):
+        task = asyncio.ensure_future(coro)
+        tasks.append(task)
+        return task
+
+    return SimpleNamespace(user_data={}, args=args or [], bot=AsyncMock(), tasks=tasks,
+                           application=SimpleNamespace(bot_data={"allowed_users": set()}, create_task=create_task))
 
 
 def buttons(markup: InlineKeyboardMarkup) -> list[tuple[str, str | None, str | None]]:
@@ -84,15 +93,26 @@ async def test_channels() -> None:
     print("\n===== 2. /channels add and remove =====")
     ctx = make_context()
     ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="EduGrandsUz")
-    fake_monitor = SimpleNamespace(watch=AsyncMock(return_value=True))
+    fake_monitor = SimpleNamespace(watch=AsyncMock(return_value=True), backfill=AsyncMock(return_value={}))
     ctx.application.bot_data["monitor"] = fake_monitor
 
-    for text in ("@edugrandsuz", "https://t.me/EduGrandsUz"):  # same channel, two spellings
-        check(f"'{text}' matches the channel pattern", bot.CHANNEL_RE.match(text) is not None)
-        await bot.add_channel_msg(make_update(text), ctx)
+    first = make_update("@edugrandsuz")
+    for update in (first, make_update("https://t.me/EduGrandsUz")):  # same channel, two spellings
+        check(f"'{update.message.text}' matches the channel pattern", bot.CHANNEL_RE.match(update.message.text) is not None)
+        await bot.add_channel_msg(update, ctx)
+    await asyncio.gather(*ctx.tasks)
     check("added once, with Telegram's capitalisation", await db.get_user_channels(USER) == ["@EduGrandsUz"])
     check("monitor told to join it (once)", fake_monitor.watch.await_count == 1)
     check("all-channels list for Telethon", await db.get_all_monitored_channels() == ["@EduGrandsUz"])
+    check("only the confirmation is shown (no 'Scanning...' message)",
+          [c.args[0] for c in first.message.reply_text.await_args_list] ==
+          ["Now monitoring @EduGrandsUz ✓ New posts will be checked against your profile."])
+    check("backfill triggered once (not again for 'already monitoring')",
+          fake_monitor.backfill.await_count == 1 and fake_monitor.backfill.await_args.args == ("@EduGrandsUz", USER, ctx.bot))
+
+    fake_monitor.backfill.side_effect = RuntimeError("history unavailable")
+    await bot._run_backfill(fake_monitor, "@EduGrandsUz", USER, ctx.bot)
+    check("backfill crash -> logged only, user sees nothing, no crash", ctx.bot.send_message.await_count == 0)
 
     update = make_update("/channels")
     await bot.channels_cmd(update, ctx)
@@ -124,6 +144,39 @@ async def test_text_to_agent() -> None:
     with patch("bot.handle_message", AsyncMock(side_effect=RuntimeError("Gemini 503"))):
         await bot.text_msg(failing, ctx)
     check("agent failure -> friendly message, no crash", "try again" in failing.message.last_reply())
+
+    empty = make_update("hello")
+    with patch("bot.handle_message", AsyncMock(return_value=None)):
+        await bot.text_msg(empty, ctx)
+    check("agent returns None -> fallback reply", empty.message.last_reply() == bot.to_html("Sorry, I couldn't process that. Try again."))
+
+    no_message = make_update("hello")
+    no_message.message = None
+    with patch("bot.handle_message", AsyncMock()) as agent:
+        await bot.text_msg(no_message, ctx)
+    check("update without a message -> ignored, no crash", agent.await_count == 0)
+    await bot._send(None, "text")  # would raise AttributeError without the guard
+    check("_send(None, ...) -> no crash", True)
+
+    # Real PTB objects: an EDITED message must not reach any handler (it has update.message = None).
+    tg_user, tg_chat = User(USER_ID, "x", False), Chat(USER_ID, "private")
+    msg = Message(1, datetime.now(timezone.utc), tg_chat, from_user=tg_user, text="show me ML internships")
+    app = bot.build_application("123:abc")
+    handled = lambda upd: [h.callback.__name__ for h in app.handlers[0] if h.check_update(upd)]
+    check("new text message -> text_msg", handled(Update(1, message=msg)) == ["text_msg"])
+    check("edited message -> no handler", handled(Update(2, edited_message=msg)) == [])
+
+    # Network resilience: retries on failed connections, longer timeouts, short log line for blips.
+    for name, request in (("bot calls", app.bot.request), ("polling", app.bot._request[0])):
+        transport = request._client_kwargs["transport"]
+        check(f"{name}: connect retries + 15 s connect timeout",
+              transport._pool._retries == bot.CONNECT_RETRIES and request._client.timeout.connect == 15.0)
+    check("error handler registered", bot.on_error in app.error_handlers)
+    with patch.object(bot.logger, "warning") as warn, patch.object(bot.logger, "error") as err:
+        await bot.on_error(None, SimpleNamespace(error=TimedOut("Timed out")))
+        check("TimedOut -> one warning line, no traceback", warn.call_count == 1 and err.call_count == 0)
+        await bot.on_error(None, SimpleNamespace(error=ValueError("bug")))
+        check("real bug -> logged as error with traceback", err.call_count == 1 and "exc_info" in err.call_args.kwargs)
 
 
 def seeded_result(opp_id: int) -> dict:
@@ -169,6 +222,20 @@ async def test_notification(opp_id: int) -> None:
           "88/100" in text and f"#{opp_id}" in text and "Strong fit with your ML &amp; NLP interests." in text)
     check("message 2 buttons: Save / Dismiss / Details",
           [b[0] for b in buttons(second.kwargs["reply_markup"])] == ["Save", "Dismiss", "Details"])
+
+
+async def test_search_by_channel(opp_id: int) -> None:
+    print("\n===== 4b. agent search filtered by channel =====")
+    for spelling in ("@EduGrandsUz", "edugrandsuz", " @EDUGRANDSUZ "):
+        result = await bot.tools.search_opportunities(USER, "", channel=spelling)
+        check(f"channel={spelling!r} finds its post", [o["id"] for o in result["opportunities"]] == [opp_id])
+    check("results say which channel they came from", result["opportunities"][0]["source_channel"] == "@EduGrandsUz")
+    other = await bot.tools.search_opportunities(USER, "", channel="@Abror1600")
+    check("other channel -> no results, and says nothing is stored from it",
+          other["count"] == 0 and other["channel_posts_stored"] == 0 and "30 days" in other["note"])
+    everything = await bot.tools.search_opportunities(USER, "")
+    check("no channel -> all channels, no channel fields", opp_id in [o["id"] for o in everything["opportunities"]]
+          and "channel" not in everything)
 
 
 async def test_callbacks(opp_id: int) -> None:
@@ -245,6 +312,91 @@ async def test_monitor(opp_id: int) -> None:
     check("channel nobody monitors -> ignored", await mon.handle_post("@RandomChannel", 1, text) == 0)
 
 
+class FakeClient:
+    """Stands in for TelegramClient: iter_messages yields the given posts newest first, like Telethon."""
+    def __init__(self, posts):
+        self.posts, self.yielded, self.call = posts, 0, None
+
+    async def iter_messages(self, channel, **kwargs):
+        self.call = (channel, kwargs)
+        for post in self.posts[: kwargs.get("limit")]:
+            self.yielded += 1
+            yield post
+
+
+def tg_post(msg_id: int, days_ago: float, text: str, entities=None):
+    return SimpleNamespace(id=msg_id, date=datetime.now(timezone.utc) - timedelta(days=days_ago),
+                           message=text, entities=entities, reply_markup=None)
+
+
+async def test_backfill() -> None:
+    print("\n===== 6. backfill when a channel is added =====")
+    link = tl.MessageEntityTextUrl(offset=len("ML Internship. Apply: "), length=6, url="https://apply.example.com")
+    posts = [  # newest first
+        tg_post(105, 1, "AI Olympiad"),
+        tg_post(104, 2, ""),  # photo without caption
+        tg_post(103, 5, "Nursing scholarship"),
+        tg_post(102, 10, "ML Internship. Apply: Havola", [link]),
+        tg_post(101, 40, "Old ML grant"),  # older than 30 days
+        tg_post(100, 41, "Older ML grant"),
+    ]
+    scores = {"AI Olympiad": 90, "Nursing scholarship": 40, "ML Internship": 75}
+    opp_ids = {}
+    for title in scores:  # one stored opportunity per post, so each is "seen" independently
+        opp_ids[title] = await db.store_opportunity(OpportunityData(
+            title=title, type="competition", deadline_raw=None, eligibility_requirements=None,
+            eligible_countries=[], education_level=[], eligible_fields=[], benefits=[], funding_details=None,
+            country="online", apply_url=None, application_fee=None, summary=title, is_opportunity=True,
+            original_language="en"), f"backfill seed {title}", "@EduGrandsUz")
+
+    async def fake_pipeline(text, channel, user_id):
+        """Like process_post: stores a match row for the user and returns the result."""
+        title = next(t for t in scores if text.startswith(t))
+        match = MatchResult(opportunity_title=title, passed_hard_filters=True, relevance_score=scores[title],
+                            match_explanation="x", action="worth_a_look")
+        await db.store_match_result(opp_ids[title], match, user_id)
+        return {"opportunity_id": opp_ids[title], "opportunity": {"title": title}, "match": match.model_dump()}
+
+    events = []  # order of everything sent to the user
+    fake_bot = AsyncMock()
+    fake_bot.send_message.side_effect = lambda **kw: events.append(("summary", kw["text"]))
+    notify = AsyncMock(side_effect=lambda *args: events.append(("notify", args[5])))  # args[5] = message id
+    client = FakeClient(posts)
+    with patch("monitor.process_post", AsyncMock(side_effect=fake_pipeline)) as pipeline, \
+         patch("monitor.send_notification", notify), patch("monitor.BACKFILL_DELAY", 0):
+        counts = await monitor.backfill_channel(client, "@EduGrandsUz", USER, fake_bot, days=30, threshold=60)
+
+        channel, kwargs = client.call
+        check("iter_messages(channel, limit=200, offset_date=now)",
+              channel == "@EduGrandsUz" and kwargs["limit"] == 200
+              and abs((datetime.now(timezone.utc) - kwargs["offset_date"]).total_seconds()) < 60)
+        texts = [c.args[0] for c in pipeline.await_args_list]
+        check("processes the 3 text posts, oldest first",
+              [t.split(".")[0] for t in texts] == ["ML Internship", "Nursing scholarship", "AI Olympiad"])
+        check("pipeline gets channel + user", all(c.args[1:] == ("@EduGrandsUz", USER) for c in pipeline.await_args_list))
+        check("hidden link expanded, like the live monitor", "Havola (https://apply.example.com)" in texts[0])
+        check("media-only post skipped", "" not in texts)
+        check("posts older than `days` skipped", not any("ML grant" in t for t in texts))
+        check("stops at the first too-old post (doesn't page further)", client.yielded == 5)
+        check("no summary message; notifications for scores >= 60, oldest first",
+              events == [("notify", 102), ("notify", 105)])
+        args = notify.await_args_list[0].args
+        check("notification has the live format's arguments (original text, bot entities, channel, id)",
+              args[0] is fake_bot and args[1] == USER and args[2] == "ML Internship. Apply: Havola"
+              and args[3][0].type == MessageEntity.TEXT_LINK and args[4:6] == ("@EduGrandsUz", 102))
+        check("returns the counts", counts == {"scanned": 3, "matched": 2, "already_seen": 0, "failed": 0})
+
+        events.clear()
+        counts = await monitor.backfill_channel(FakeClient(posts), "@EduGrandsUz", USER, fake_bot, days=3)
+        check("days=3 -> only the 1-day-old post; already seen -> nothing sent",
+              events == [] and counts == {"scanned": 1, "matched": 0, "already_seen": 1, "failed": 0})
+
+        events.clear()
+        pipeline.reset_mock()
+        await monitor.backfill_channel(FakeClient(posts), "@EduGrandsUz", "999", fake_bot)
+        check("user without a profile -> nothing processed, nothing sent", pipeline.await_count == 0 and events == [])
+
+
 class db_reset_matches:
     """Clear match_results for an opportunity so each monitor case starts as 'first time seen'."""
     def __init__(self, opp_id: int):
@@ -267,8 +419,10 @@ async def main() -> None:
     await test_text_to_agent()
     opp_id = await seed_opportunity()
     await test_notification(opp_id)
+    await test_search_by_channel(opp_id)
     await test_callbacks(opp_id)
     await test_monitor(opp_id)
+    await test_backfill()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

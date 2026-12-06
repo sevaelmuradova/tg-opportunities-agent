@@ -112,6 +112,13 @@ CASES = [
         ("tool = update_profile(fields_of_interest)", lambda t: t.tool == "update_profile" and t.args.get("field") == "fields_of_interest"),
         ("profile updated", lambda t: t.result.get("ok") is True),
     ]),
+    ("@Abror1600 can you check posts from that channel and see what's relevant to my profile?", [
+        ENGLISH,
+        ("tool = search_opportunities(channel=@Abror1600)",
+         lambda t: t.tool == "search_opportunities" and (t.args.get("channel") or "").lstrip("@").lower() == "abror1600"),
+        ("only #2 (the @Abror1600 post)", lambda t: ids_in(t.result) == [2]),
+        ("reply mentions #2", lambda t: re.search(r"#\s?2\b", t.response) is not None),
+    ]),
     ("what's good for gap year students?", [
         ENGLISH,
         ("tool = general_question", lambda t: t.tool == "general_question"),
@@ -124,7 +131,8 @@ async def main() -> None:
     await db.init_db()
     await db.store_user_profile(USER, MY_PROFILE)
     for opportunity, match in SEED:
-        opp_id = await db.store_opportunity(opportunity, f"seed: {opportunity.title}", None)
+        channel = "@Abror1600" if opportunity.title.startswith("NLP") else "@EduGrandsUz"
+        opp_id = await db.store_opportunity(opportunity, f"seed: {opportunity.title}", channel)
         await db.store_match_result(opp_id, match, USER)
     print(f"Seeded {len(SEED)} opportunities (IDs 1-{len(SEED)}); ML internship deadline {ML_DEADLINE}")
 

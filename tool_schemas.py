@@ -18,8 +18,9 @@ OPPORTUNITY_ID = {
 FUNCTION_DECLARATIONS = [
     {
         "name": "search_opportunities",
-        "description": "Search stored opportunities by keyword, optionally filtered by type and minimum "
-        "relevance score. Returns the top 5 matches, best first. Use for 'show me / find / any ... ?'.",
+        "description": "Search stored opportunities by keyword, optionally filtered by type, source channel "
+        "and minimum relevance score. Returns the top 5 matches, best first. Use for 'show me / find / "
+        "any ... ?' and for 'what's relevant from @SomeChannel?'.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -34,6 +35,13 @@ FUNCTION_DECLARATIONS = [
                     "enum": OPPORTUNITY_TYPES,
                     "nullable": True,
                     "description": "Only this kind of opportunity; null for any kind.",
+                },
+                "channel": {
+                    "type": "STRING",
+                    "nullable": True,
+                    "description": "Only posts from this Telegram channel, as its username, e.g. '@EduGrandsUz', "
+                    "when the user names a channel ('@X', 't.me/X', 'X kanalidan'). Null for all channels. "
+                    "With a channel and no topic, use an empty query.",
                 },
                 "min_score": {
                     "type": "INTEGER",

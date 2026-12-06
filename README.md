@@ -69,6 +69,9 @@ Open your bot in Telegram:
 2. Send `/channels`, then send a channel username such as `@EduGrandsUz` (or a `t.me/...` link).
    Your account joins the channel so it receives new posts. Remove a channel with the button
    under `/channels`.
+3. Adding a channel also scans its posts from the last 30 days automatically, in the background:
+   you get a notification for each one that matches your profile (nothing if none match). This
+   can take a few minutes.
 
 ### 6. It's monitoring
 Keep `main.py` running. Every new text post in your channels goes through extraction and scoring.

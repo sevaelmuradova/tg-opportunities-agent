@@ -10,14 +10,16 @@ import html
 import logging
 import re
 
+import httpx
 from telegram import (
     InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters,
 )
+from telegram.request import HTTPXRequest
 
 import db
 import tools
@@ -67,6 +69,9 @@ def _chunks(text: str) -> list[str]:
 
 async def _send(message, text: str, reply_markup=None) -> None:
     """Reply with Markdown-ish bold rendered; fall back to plain text if Telegram rejects the HTML."""
+    if message is None:  # e.g. a button under a message Telegram no longer gives us
+        logger.warning("No message to reply to; dropping reply: %.80r", text)
+        return
     chunks = _chunks(text)
     for i, chunk in enumerate(chunks):
         markup = reply_markup if i == len(chunks) - 1 else None
@@ -258,6 +263,19 @@ async def add_channel_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"Now monitoring {channel} ✓ New posts will be checked against your profile."
         if added else f"You're already monitoring {channel}."
     )
+    if added and monitor is not None:
+        # Silent backfill: the user only sees notifications for matching posts. Background task: a backfill takes minutes, and PTB handles updates one at a time, so
+        # awaiting it here would freeze the bot for everyone until it finished.
+        context.application.create_task(_run_backfill(monitor, channel, _uid(update), context.bot))
+
+
+async def _run_backfill(monitor, channel: str, user_id: str, bot) -> None:
+    """monitor.backfill() sends the notifications itself; a total failure is only logged (users never
+    see scan status messages). New posts from the channel are still checked live."""
+    try:
+        await monitor.backfill(channel, user_id, bot)
+    except Exception:  # e.g. Telegram refused to list the channel's history
+        logger.exception("Backfill failed for %s (user %s)", channel, user_id)
 
 
 # ---------------------------------------------------------------- /saved, /deadlines, /help
@@ -301,13 +319,16 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update, context):
         return
+    message = update.message
+    if message is None or not message.text:  # handlers only take new messages, but be safe
+        return
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
     try:
-        reply = await handle_message(_uid(update), update.message.text)
+        reply = await handle_message(_uid(update), message.text)
     except Exception:
         logger.exception("Agent failed")
         reply = "Sorry, something went wrong (the AI service may be busy). Please try again in a minute."
-    await _send(update.message, reply or "…")
+    await _send(message, reply or "Sorry, I couldn't process that. Try again.")
 
 
 # ---------------------------------------------------------------- inline buttons
@@ -367,11 +388,41 @@ async def send_notification(bot, user_id: str, post_text: str, post_entities: li
 # ---------------------------------------------------------------- wiring
 
 
-def build_application(token: str, allowed_users: set[int] | None = None) -> Application:
-    app = Application.builder().token(token).build()
-    app.bot_data["allowed_users"] = allowed_users or set()
+CONNECT_RETRIES = 3  # extra attempts when a connection to Telegram can't be opened
 
-    text_only = filters.TEXT & ~filters.COMMAND
+
+def _telegram_request(pool_size: int) -> HTTPXRequest:
+    """HTTP client for Bot API calls: longer timeouts than PTB's 5 s, and automatic retries of failed
+    CONNECTIONS. Only connecting is retried (httpx's `retries` covers ConnectError/ConnectTimeout), so
+    a request that may have reached Telegram is never sent twice -> no duplicate messages.
+    The transport carries the pool limit because a custom transport replaces PTB's own."""
+    transport = httpx.AsyncHTTPTransport(retries=CONNECT_RETRIES, limits=httpx.Limits(max_connections=pool_size))
+    return HTTPXRequest(connect_timeout=15.0, read_timeout=20.0, write_timeout=20.0, pool_timeout=10.0,
+                        httpx_kwargs={"transport": transport})
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Network blips get one log line instead of a traceback; anything else is logged in full.
+    (A step of /start that failed to send its next question stays on that step: the user just
+    answers again.)"""
+    error = context.error
+    if isinstance(error, NetworkError):  # includes TimedOut
+        logger.warning("Telegram network problem, update skipped: %s: %s", type(error).__name__, error)
+    else:
+        logger.error("Unhandled error while processing an update", exc_info=error)
+
+
+def build_application(token: str, allowed_users: set[int] | None = None) -> Application:
+    app = (Application.builder().token(token)
+           .request(_telegram_request(pool_size=256))  # PTB's default pool size
+           .get_updates_request(_telegram_request(pool_size=1))  # polling uses one connection
+           .build())
+    app.bot_data["allowed_users"] = allowed_users or set()
+    app.add_error_handler(on_error)
+
+    # UpdateType.MESSAGE: new messages only. Without it, an EDITED message also reaches these
+    # handlers, with update.message = None (the text is in update.edited_message) -> crashes.
+    text_only = filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND
     app.add_handler(ConversationHandler(
         entry_points=[CommandHandler("start", start)],
         states={
