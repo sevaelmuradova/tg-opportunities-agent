@@ -9,11 +9,13 @@ the opportunity passes and Stage 2 judges it.
 """
 import re
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from gemini import generate_structured
-from models import MatchAction, MatchResult, OpportunityData, UserProfile
+import eligibility as official_rules
+from models import Eligibility, MatchAction, MatchResult, OpportunityData, UserProfile
 
 # ---------------------------------------------------------------- text helpers
 
@@ -247,56 +249,135 @@ def hard_filter(opp: OpportunityData, profile: UserProfile, today: date | None =
 
 # ---------------------------------------------------------------- Stage 2
 
-SCORING_PROMPT = """You decide how relevant one opportunity is for one specific person.
+SCORING_PROMPT = """You judge one opportunity for one specific person, in two SEPARATE parts: \
+how well it fits them (fit_score) and whether they can apply (eligibility). Never mix the two: a \
+perfect-fit opportunity they can't apply to gets a HIGH fit_score and eligibility "not_eligible".
 
 You receive the person's profile and the opportunity as JSON (extracted earlier from a Telegram post; \
 some text fields may be in Uzbek or Russian). The opportunity already passed hard filters (deadline, \
-country, fee, proof of enrollment), so do not reject it for those reasons.
+country, fee, proof of enrollment), so don't judge those again.
 
-relevance_score (0-100):
-- 80-100: strong match with their fields_of_interest, skills and goals, and they can realistically apply.
+fit_score (0-100), IGNORING eligibility:
+- 80-100: strong match with their fields_of_interest, skills and goals.
 - 50-79: partial match, or clearly useful for their goals but not central.
-- 0-49: a different field, the wrong level, or little value for their goals.
-Weigh: match with fields_of_interest and skills (related fields count, e.g. robotics or software \
-engineering for someone into ML/CS); how much it serves their stated goals; age limits vs their age; \
-language requirements vs their languages; cost (no_fee_preferred, max_application_fee; whether \
-travel is funded if it is offline); whether their education_level fits the target level.
+- 0-49: a different field or little value for their goals.
+Weigh: fields_of_interest and skills (related fields count, e.g. robotics or software engineering for \
+someone into ML/CS); how much it serves their goals; cost (no_fee_preferred, max_application_fee; \
+whether travel is funded if it is offline).
 Empty profile lists (skills, languages) mean "not provided", NOT "none": don't penalise them for it.
 
-match_explanation: 2-3 sentences in English, talking to the person ("you"), with concrete reasons.
+eligibility: can THIS person apply, judged from the opportunity data against their age, \
+education_level, location and languages:
+- "eligible": the rules include someone in their situation, or state no rule they fail.
+- "not_eligible": an explicit rule excludes them and no stated exception covers them: an age range \
+they're outside ("ages 14-18" for a 19-year-old), "PhD students only", a nationality they don't have, \
+a language test they clearly can't meet.
+- "unclear": the rules target a group they may or may not belong to, and the text doesn't say. Typical \
+for someone on a gap year (finished school, not enrolled at university): "for high-school students", \
+"for current students", "undergraduates", "school students and graduates" without a year. Many such \
+programs accept gap-year students; the post usually doesn't say. Never guess "eligible" or \
+"not_eligible" here.
+A field or topic mismatch is NEVER an eligibility problem: that belongs in fit_score only.
+eligibility_rule: the kind of rule your verdict rests on: "age", "education" (level or enrolment \
+status), "nationality" (citizenship/residence), "language", "other", or "none" (no relevant rule).
+eligibility_reason: one English sentence naming the specific rule and how it applies to them \
+(e.g. "Ages 14-18 only; you are 19."). For "eligible" with no rules: "No restrictions stated that exclude you."
 
-education_flag: one short sentence about an education-eligibility doubt, or null.
-- Set it when the opportunity targets a level the person may not have and doesn't explicitly \
-include theirs. Most common case: the person is not at university (education_level high_school, \
-gap_year or working) but the opportunity is for undergraduates / university students / "currently \
-enrolled" students. Name the concern and end with "consider emailing to confirm eligibility".
-- null if it is open to anyone, explicitly includes their level (e.g. allows school graduates or \
-gap-year students), or states no education level.
-- A clearly wrong level (e.g. PhD-only for a high-school student) is not a flag: give a low score.
-- Only for education level. Never use it for field, country, fee, age or language mismatches: \
-those belong in the score and the explanation.
+match_explanation: 2-3 sentences in English, talking to the person ("you"), about the FIT only: \
+concrete reasons it does or doesn't match their interests and goals. Don't mention eligibility or \
+age here; that goes in eligibility_reason.
 
-action (follow these rules exactly):
-- "apply_but_email_first": education_flag is set and relevance_score >= 50
-- "highly_relevant": no education_flag and relevance_score >= 80
-- "worth_a_look": no education_flag and relevance_score 50-79
-- "not_for_you": relevance_score < 50
+RECENT FEEDBACK (if given): opportunities this person recently saved or dismissed, with the reason \
+when they gave one. Use it to calibrate fit_score: similar opportunities (same field, type or kind of \
+benefit) higher if they saved such things, lower if they dismissed them, following the reason ("too \
+expensive" -> cost matters more; "not my field" -> that field fits less; "not eligible" -> look harder \
+at eligibility for similar ones). It refines the profile; it never overrides clear facts about this \
+opportunity. Mention it in match_explanation only when it changed your judgment.
+
+NOTES ABOUT THE PERSON (if given): facts they told the assistant (plans, constraints, preferences, \
+what they already applied to). Treat them like profile facts: e.g. "already applied to X" -> this \
+same opportunity fits less now; "prefers online programs" -> offline ones fit less.
 """
 
 
 class LLMScore(BaseModel):
-    relevance_score: int = Field(ge=0, le=100, description="0-100 relevance for this person")
-    match_explanation: str = Field(description="2-3 English sentences explaining the score")
-    education_flag: str | None = Field(description="Gap-year eligibility concern, or null")
-    action: MatchAction
+    fit_score: int = Field(ge=0, le=100, description="0-100: fit with interests, skills, goals; ignores eligibility")
+    eligibility: Eligibility = Field(description="eligible / not_eligible / unclear for this person")
+    eligibility_rule: Literal["age", "education", "nationality", "language", "other", "none"] = Field(
+        description="Kind of rule the eligibility verdict rests on")
+    eligibility_reason: str = Field(description="One English sentence: the rule and how it applies to the person")
+    match_explanation: str = Field(description="2-3 English sentences about the fit")
 
 
-async def llm_score(opp: OpportunityData, profile: UserProfile) -> LLMScore:
-    """Gemini call: score an opportunity that already passed the hard filters."""
+# Combining fit + eligibility into the final score/action is deterministic, here in code.
+FIT_MIN = 50            # below this: not for you, whatever the eligibility
+HIGH_FIT = 80
+NOT_ELIGIBLE_CAP = 20   # can't apply -> never notified, never in default searches (min_score 50)
+EMAIL_HINT = "Check the official rules or email the organisers to confirm eligibility."
+
+
+def post_verdict(score: "LLMScore", profile: UserProfile) -> tuple[str, str]:
+    """The post-based eligibility, with one deterministic correction: for someone not enrolled
+    (gap year, school, working), "not eligible" because of education level is only a guess from the
+    post ("undergraduates", "students"): many such programs accept them. That becomes "unclear", so
+    only the official page (or an email) can rule them out. Age/nationality exclusions stay."""
+    if (score.eligibility == "not_eligible" and score.eligibility_rule == "education"
+            and education_key(profile.education_level) in NOT_ENROLLED_LEVELS):
+        return "unclear", f"{score.eligibility_reason} The post may not cover people in your situation."
+    return score.eligibility, score.eligibility_reason
+
+
+def should_notify(match: dict, threshold: int) -> bool:
+    """Score >= threshold, OR it fits (fit >= FIT_MIN) and eligibility is unclear: the user should see
+    those and decide (email the organisers / check the rules) instead of the bot silently dropping them."""
+    score = match.get("relevance_score")
+    if score is not None and score >= threshold:
+        return True
+    return match.get("eligibility") == "unclear" and (match.get("fit_score") or 0) >= FIT_MIN
+
+
+def decide(fit: int, eligibility: str, reason: str) -> tuple[int, MatchAction, str | None]:
+    """(relevance_score, action, education_flag) from the two judgments."""
+    if eligibility == "not_eligible":
+        return min(fit, NOT_ELIGIBLE_CAP), "not_for_you", None
+    if fit < FIT_MIN:
+        return fit, "not_for_you", None
+    if eligibility == "unclear":
+        return fit, "apply_but_email_first", f"{reason} {EMAIL_HINT}"
+    return fit, "highly_relevant" if fit >= HIGH_FIT else "worth_a_look", None
+
+
+REASON_TEXT = {"field": "not my field", "cost": "too expensive", "eligibility": "not eligible"}
+
+
+def format_feedback(feedback: list[dict]) -> str:
+    """db.get_feedback_examples() rows -> prompt lines, e.g.
+    '- DISMISSED (too expensive): SAT Prep Bootcamp [program; fields: test prep; fee: $50]'."""
+    lines = []
+    for f in feedback:
+        verdict = "SAVED" if f["action"] == "saved" else "DISMISSED"
+        if f["action"] == "dismissed" and f.get("reason") in REASON_TEXT:
+            verdict += f" ({REASON_TEXT[f['reason']]})"
+        details = [f.get("type") or "?"]
+        if f.get("eligible_fields"):
+            details.append("fields: " + ", ".join(f["eligible_fields"]))
+        if f.get("application_fee"):
+            details.append(f"fee: {f['application_fee']}")
+        lines.append(f"- {verdict}: {f['title']} [{'; '.join(details)}]")
+    return "\n".join(lines)
+
+
+async def llm_score(opp: OpportunityData, profile: UserProfile, feedback: list[dict] | None = None,
+                    notes: list[str] | None = None) -> LLMScore:
+    """Gemini call: score an opportunity that already passed the hard filters.
+    feedback = the user's recent saves/dismissals (learning level 1: in-context examples);
+    notes = the user's long-term memory notes (db.user_memories)."""
     user_text = (
         f"Today's date: {date.today().isoformat()}\n\n"
         f"PERSON PROFILE:\n{profile.model_dump_json(indent=2)}\n\n"
-        f"OPPORTUNITY:\n{opp.model_dump_json(indent=2)}"
+        + (f"NOTES ABOUT THE PERSON:\n" + "\n".join(f"- {n}" for n in notes) + "\n\n" if notes else "")
+        + (f"RECENT FEEDBACK (newest first):\n{format_feedback(feedback)}\n\n" if feedback else "")
+        + f"OPPORTUNITY:\n{opp.model_dump_json(indent=2)}"
     )
     return await generate_structured(SCORING_PROMPT, user_text, LLMScore)
 
@@ -304,7 +385,12 @@ async def llm_score(opp: OpportunityData, profile: UserProfile) -> LLMScore:
 # ---------------------------------------------------------------- entry point
 
 
-async def match_opportunity(opp: OpportunityData, profile: UserProfile) -> MatchResult:
+async def match_opportunity(opp: OpportunityData, profile: UserProfile, feedback: list[dict] | None = None,
+                            notes: list[str] | None = None, *, raw_text: str | None = None,
+                            opportunity_id: int | None = None, web_check: bool = True) -> MatchResult:
+    """Hard filters, then the LLM judges fit and eligibility separately. If it fits (>= FIT_MIN) but
+    isn't clearly eligible from the post, the official page decides (eligibility.check, cached per
+    opportunity_id; web_check=False skips it). The final score/action come from decide()."""
     failures = hard_filter(opp, profile)
     if failures:
         return MatchResult(
@@ -315,12 +401,25 @@ async def match_opportunity(opp: OpportunityData, profile: UserProfile) -> Match
             action="not_for_you",
         )
 
-    score = await llm_score(opp, profile)
+    score = await llm_score(opp, profile, feedback, notes)
+    (verdict, reason), source, quote = post_verdict(score, profile), None, None
+    if web_check and score.fit_score >= FIT_MIN and verdict != "eligible":
+        page = await official_rules.check(opp, profile, raw_text, opportunity_id)
+        if page is not None and page.eligibility != "unclear":  # the official page settles it
+            verdict, reason, source, quote = page.eligibility, page.reason, page.source_url, page.quote
+        elif page is not None and verdict == "unclear":  # read, but the page doesn't say either
+            reason = f"{reason} The official page doesn't say either."
+    relevance, action, flag = decide(score.fit_score, verdict, reason)
     return MatchResult(
         opportunity_title=opp.title,
         passed_hard_filters=True,
-        relevance_score=score.relevance_score,
+        relevance_score=relevance,
         match_explanation=score.match_explanation,
-        education_flag=score.education_flag,
-        action=score.action,
+        education_flag=flag,
+        action=action,
+        fit_score=score.fit_score,
+        eligibility=verdict,
+        eligibility_reason=reason,
+        eligibility_source=source,
+        eligibility_quote=quote,
     )

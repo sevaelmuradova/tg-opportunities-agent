@@ -1,6 +1,6 @@
 """Layer 5, Part B: bot interface (python-telegram-bot v21+, async).
 
-Commands: /start (profile setup), /channels, /saved, /deadlines, /cancel, /help.
+Commands: /start (profile setup), /channels, /saved, /deadlines, /reminders, /memory, /cancel, /help.
 Plain text -> agent.handle_message(). @channel or t.me link -> add a monitored channel.
 send_notification() is called by the monitor for relevant new posts.
 
@@ -12,7 +12,7 @@ import re
 
 import httpx
 from telegram import (
-    InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update,
+    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update,
 )
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError
@@ -136,16 +136,28 @@ def format_details(opp: dict) -> str:
     return "\n".join(lines).strip()
 
 
+ELIGIBILITY_LABELS = {"eligible": "✅ Eligible", "not_eligible": "❌ Not eligible", "unclear": "⚠️ Eligibility unclear"}
+
+
 def format_score(result: dict) -> str:
+    """Fit and eligibility shown separately, so a low score says WHY: wrong field, or can't apply."""
     match, opp = result["match"], result["opportunity"]
-    lines = [
-        f"🎯 Relevance {match['relevance_score']}/100 · {match['action'].replace('_', ' ')}",
-        f"#{result['opportunity_id']} {opp['title']}",
-    ]
+    if match.get("eligibility"):
+        head = f"🎯 Fit {match['fit_score']}/100 · {ELIGIBILITY_LABELS[match['eligibility']]}"
+    else:  # results stored before fit/eligibility existed
+        head = f"🎯 Relevance {match['relevance_score']}/100 · {match['action'].replace('_', ' ')}"
+    lines = [head, f"#{result['opportunity_id']} {opp['title']}"]
     if opp.get("deadline_parsed") or opp.get("deadline_raw"):
         lines.append(f"Deadline: {opp.get('deadline_parsed') or opp.get('deadline_raw')}")
     lines += ["", match["match_explanation"]]
-    if match.get("education_flag"):
+    if match.get("eligibility"):
+        lines += ["", f"Eligibility: {match.get('education_flag') or match.get('eligibility_reason')}"]
+        if match["eligibility"] == "unclear" and opp.get("apply_url"):
+            lines.append(f"Rules / contact: {opp['apply_url']}")
+        if match.get("eligibility_quote"):
+            lines.append(f"“{match['eligibility_quote']}”" + (f" ({match['eligibility_source']})"
+                                                              if match.get("eligibility_source") else ""))
+    elif match.get("education_flag"):
         lines += ["", f"⚠️ {match['education_flag']}"]
     return "\n".join(lines)
 
@@ -411,11 +423,55 @@ async def deadlines_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _send(update.message, f"Deadlines in the next {days} days:\n\n{body}")
 
 
+# ---------------------------------------------------------------- /reminders, /memory
+
+
+async def _reminders_view(user_id: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    result = await tools.list_reminders(user_id)
+    footer = ("Saved opportunities also get automatic deadline alerts 7, 3 and 1 days before and on the day. "
+              "To add a reminder, just write e.g. \"remind me about #26 on Friday\".")
+    if not result["count"]:
+        return f"No reminders scheduled.\n\n{footer}", None
+    lines, rows = [], []
+    for r in result["reminders"]:
+        what = " · ".join(x for x in (f"#{r['opportunity_id']} {r.get('title') or ''}".strip()
+                                      if r.get("opportunity_id") else None, r.get("note")) if x)
+        lines.append(f"{r['remind_on']}: {what}")
+        rows.append([InlineKeyboardButton(f"✕ Cancel {r['remind_on']}", callback_data=f"rmrem:{r['reminder_id']}")])
+    return f"Scheduled reminders:\n\n" + "\n".join(lines) + f"\n\n{footer}", InlineKeyboardMarkup(rows)
+
+
+async def reminders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _allowed(update, context):
+        return
+    text, markup = await _reminders_view(_uid(update))
+    await update.message.reply_text(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _memory_view(user_id: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    notes = await db.get_memories(user_id)
+    if not notes:
+        return ("I don't remember anything about you yet (besides your /start profile).\n\nTell me things "
+                "like \"remember that I prefer online programs\" or \"I already applied to Livops\"."), None
+    lines = [f"{i}. {m['text']}" for i, m in enumerate(notes, 1)]
+    rows = [[InlineKeyboardButton(f"✕ Forget {i}", callback_data=f"rmmem:{m['id']}")] for i, m in enumerate(notes, 1)]
+    return ("What I remember about you (used for answers and for scoring new posts):\n\n" + "\n".join(lines)
+            + "\n\nTap a button to forget a note."), InlineKeyboardMarkup(rows)
+
+
+async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _allowed(update, context):
+        return
+    text, markup = await _memory_view(_uid(update))
+    await update.message.reply_text(text, reply_markup=markup)
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/start - set up your profile\n/channels - channels I monitor for you\n/saved - your saved "
-        "opportunities\n/deadlines [days] - upcoming deadlines (default 7)\n\nOr just write to me in "
-        "Uzbek, Russian or English."
+        "opportunities\n/deadlines [days] - upcoming deadlines (default 7)\n/reminders - scheduled reminders"
+        "\n/memory - what I remember about you\n\nOr just write to me in Uzbek, Russian or English, e.g. "
+        "\"remind me about #26 on Friday\"."
     )
 
 
@@ -469,6 +525,25 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         result = await tools.get_opportunity_details(user_id, int(value), source="button")
         text = result["error"] if "error" in result else format_details(result["opportunity"])
         await _send(query.message, text)
+    elif kind == "applied":  # from a reminder: stops its deadline alerts
+        result = await tools.mark_applied(user_id, int(value))
+        if "error" in result:
+            await query.answer(result["error"], show_alert=True)
+            return
+        await query.answer("Marked as applied ✓ No more deadline alerts for it. Good luck!")
+        await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("✓ Applied", callback_data="noop"),
+            InlineKeyboardButton("Details", callback_data=f"details:{value}")]]))
+    elif kind == "rmrem":
+        cancelled = await db.cancel_reminder(user_id, int(value))
+        await query.answer("Reminder cancelled" if cancelled else "Already sent or cancelled")
+        text, markup = await _reminders_view(user_id)
+        await query.edit_message_text(text, reply_markup=markup, disable_web_page_preview=True)
+    elif kind == "rmmem":
+        forgotten = await db.delete_memory(user_id, int(value))
+        await query.answer("Forgotten" if forgotten else "Already forgotten")
+        text, markup = await _memory_view(user_id)
+        await query.edit_message_text(text, reply_markup=markup)
     elif kind == "rmchan":
         removed = await db.remove_channel(user_id, value)
         await query.answer(f"Removed {value}" if removed else "Already removed")
@@ -499,6 +574,34 @@ async def send_notification(bot, user_id: str, post_text: str, post_entities: li
 
 
 # ---------------------------------------------------------------- wiring
+
+
+# The menu Telegram shows when the user types "/". Telegram picks the description list matching the
+# user's app language (language_code); None = the default for every other language.
+COMMANDS = ("start", "channels", "saved", "deadlines", "reminders", "memory", "help", "cancel")
+COMMAND_DESCRIPTIONS = {
+    None: ("Set up or redo your profile", "Channels I monitor for you (add / remove)",
+           "Your saved opportunities", "Saved deadlines coming up (e.g. /deadlines 30)",
+           "Your scheduled reminders", "What I remember about you", "How to use this bot",
+           "Stop the profile setup"),
+    "uz": ("Profilni sozlash yoki qayta to'ldirish", "Kuzatiladigan kanallar (qo'shish / o'chirish)",
+           "Saqlangan imkoniyatlar", "Yaqinlashayotgan dedlaynlar (masalan /deadlines 30)",
+           "Rejalashtirilgan eslatmalar", "Siz haqingizda nimalarni eslab qolganim", "Botdan foydalanish",
+           "Profil sozlashni to'xtatish"),
+    "ru": ("Настроить или заново заполнить профиль", "Каналы, которые я отслеживаю (добавить / удалить)",
+           "Сохранённые возможности", "Ближайшие дедлайны (например /deadlines 30)",
+           "Запланированные напоминания", "Что я о вас помню", "Как пользоваться ботом",
+           "Остановить настройку профиля"),
+}
+
+
+async def set_commands(bot) -> None:
+    """Register the "/" menu with Telegram (once per start; failures only logged)."""
+    for language, descriptions in COMMAND_DESCRIPTIONS.items():
+        try:
+            await bot.set_my_commands([BotCommand(c, d) for c, d in zip(COMMANDS, descriptions)], language_code=language)
+        except TelegramError as exc:
+            logger.warning("Couldn't set the command menu (%s): %s", language or "default", exc)
 
 
 CONNECT_RETRIES = 3  # extra attempts when a connection to Telegram can't be opened
@@ -554,6 +657,8 @@ def build_application(token: str, allowed_users: set[int] | None = None) -> Appl
     app.add_handler(CommandHandler("channels", channels_cmd))
     app.add_handler(CommandHandler("saved", saved_cmd))
     app.add_handler(CommandHandler("deadlines", deadlines_cmd))
+    app.add_handler(CommandHandler("reminders", reminders_cmd))
+    app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(MessageHandler(filters.Regex(CHANNEL_RE) & text_only, add_channel_msg))
     app.add_handler(MessageHandler(text_only, text_msg))

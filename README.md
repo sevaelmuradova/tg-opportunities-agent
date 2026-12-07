@@ -3,7 +3,7 @@
 A personal Telegram agent that watches opportunity channels (scholarships, internships,
 competitions, grants), scores every new post against your profile with Gemini, and sends you the
 relevant ones. You can also chat with it in Uzbek, Russian or English: "show me ML internships",
-"save #3", "what deadlines do I have?".
+"save #3", "what deadlines do I have?", "remind me about #3 on Friday".
 
 ## How it works
 
@@ -14,6 +14,8 @@ relevant ones. You can also chat with it in Uzbek, Russian or English: "show me 
 3. **Bot** (`bot.py`, python-telegram-bot): sends you posts that score at least
    `NOTIFICATION_THRESHOLD`, each with Save / Dismiss / Details buttons. It also answers your
    messages through the agent (`agent.py`).
+4. **Reminders** (`reminders.py`): every morning it messages you about saved opportunities whose
+   deadline is 7, 3 or 1 days away or today, plus any reminder you asked for.
 
 ## First-run setup
 
@@ -39,6 +41,8 @@ TELEGRAM_API_ID=1234567
 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
 TELEGRAM_PHONE=+998901234567
 NOTIFICATION_THRESHOLD=60
+# Reminders are sent from this hour (local time of the machine running the bot), default 9.
+REMINDER_HOUR=9
 
 # Recommended: only these Telegram user ids may use the bot (comma-separated).
 # Get your id from @userinfobot.
@@ -80,13 +84,44 @@ When a post scores at least `NOTIFICATION_THRESHOLD` (default 60), you get the o
 Details** buttons.
 
 ## Commands
+Type `/` in the chat to see this list with descriptions (in English, Uzbek or Russian, following your
+Telegram language). You can also ask "why didn't I get #53?" to see how a post was judged for you.
 - `/start`: set up or redo your profile
 - `/channels`: list, add and remove monitored channels
 - `/saved`: your saved opportunities
 - `/deadlines [days]`: saved opportunities due soon (default 7 days)
+- `/reminders`: reminders you scheduled, with Cancel buttons
+- `/memory`: what the bot remembers about you, with Forget buttons
 - `/cancel`: stop the profile setup
 - Anything else is a message to the agent, for example "add Python to my skills" or
   "tell me more about #4".
+
+## Fit and eligibility
+Every post gets two separate judgments: **fit** (does it match your interests and goals?) and
+**eligibility** (can you apply: ✅ eligible / ❌ not eligible / ⚠️ unclear, with the reason). A post
+you can't apply to is never notified, however well it fits.
+- If a post fits but the post alone doesn't settle eligibility (e.g. "for high-school students" when
+  you're on a gap year), the bot reads the **official page**: the post's link, or for aggregator
+  sites like edugrants.uz the organiser's link on that page. It only trusts a verdict with an exact
+  quote from a page it actually read; the notification shows that quote and link.
+- If the page doesn't say either, you're still notified whenever the post fits (fit ≥ 50, even
+  below `NOTIFICATION_THRESHOLD`), marked "⚠️ Eligibility unclear" with a link to check the rules
+  or email the organisers.
+- For gap-year/school/working users, "not eligible because of education level" from the post alone
+  is treated as unclear: only the official page can rule you out on that.
+
+## Reminders and memory
+- **Automatic deadline alerts** for everything you **saved** that has a clear deadline: 7, 3 and
+  1 days before, and on the day. Each alert has **I applied ✓** (stops the alerts) and **Details**.
+  Dismissing a saved post also stops them. If the bot was off on an alert day, you get the next
+  one when it starts again (e.g. "closes in 5 days").
+- **Your own reminders:** write "remind me about #26 on Friday" or "remind me in 3 days to email
+  the professor". They arrive on that morning; there is no time of day.
+- **Long-term memory:** tell it lasting facts that aren't part of your profile, e.g. "remember I
+  prefer online programs" or "I already applied to Livops". These notes are used in answers and
+  when scoring new posts. See or delete them with `/memory`, or write "forget that ...".
+- **Conversation memory:** the agent sees your last 10 messages from the past 24 hours, so "save
+  it" works after "tell me about #26".
 
 ## Notes
 - **Text only:** posts with only a photo or video and no text are skipped. The notification
@@ -95,6 +130,17 @@ Details** buttons.
   not sent twice.
 - **Access:** if `TELEGRAM_ALLOWED_USERS` is empty, anyone who finds the bot can use it, spend
   your Gemini quota, and make your account join channels. Set it.
+
+## Measuring quality (eval set)
+```bash
+.venv/bin/python eval_label.py   # label your real stored posts (keys below)
+.venv/bin/python eval_run.py     # re-score them, see precision/recall and where the bot disagrees with you
+```
+Labels: **y** my field and I can apply · **n** not my field · **e** my field but I'm not eligible ·
+**u** my field, eligibility unclear (I'd email) · **x** not an opportunity. The report checks fit and
+eligibility separately, so a miss shows whether the bot judged the topic or your eligibility wrong.
+Labels and results stay on your machine (gitignored). Run `eval_run.py` before and after changing a
+prompt to see whether it actually got better.
 
 ## Tests
 ```bash

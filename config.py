@@ -29,8 +29,13 @@ GEMINI_MODELS = [
 ]
 
 
-def gemini_api_url(model: str) -> str:
-    return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# Embeddings for semantic search (multilingual: an English query finds Uzbek/Russian posts).
+GEMINI_EMBED_MODEL = os.environ.get("GEMINI_EMBED_MODEL", "gemini-embedding-001")
+EMBED_DIM = 768
+
+
+def gemini_api_url(model: str, method: str = "generateContent") -> str:
+    return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:{method}"
 
 
 def get_api_key() -> str:

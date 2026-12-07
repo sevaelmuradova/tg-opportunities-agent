@@ -61,6 +61,20 @@ CREATE TABLE IF NOT EXISTS match_results (
     passed_hard_filters BOOLEAN,
     filter_failures     TEXT,  -- JSON array
     created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    -- + the MATCH_RESULT_COLUMNS below (added by init_db, so older databases get them too)
+);
+
+-- Eligibility read from the official page (eligibility.py), cached per post and per "situation"
+-- (age/education/country): the same post is checked once, not on every rescore or per user.
+CREATE TABLE IF NOT EXISTS eligibility_checks (
+    opportunity_id INTEGER REFERENCES opportunities(id),
+    situation      TEXT,
+    eligibility    TEXT CHECK (eligibility IN ('eligible', 'not_eligible', 'unclear')),
+    reason         TEXT,
+    quote          TEXT,
+    source_url     TEXT,
+    checked_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (opportunity_id, situation)
 );
 
 CREATE TABLE IF NOT EXISTS user_actions (
@@ -103,6 +117,52 @@ CREATE TABLE IF NOT EXISTS interaction_events (
     detail         TEXT,
     created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Agent conversation, for short-term memory ("save it" after "tell me about #26").
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id         INTEGER PRIMARY KEY,
+    user_id    TEXT,
+    role       TEXT CHECK (role IN ('user', 'assistant')),
+    text       TEXT,
+    tool       TEXT,  -- for assistant turns: the tool that produced the reply
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS chat_messages_user ON chat_messages (user_id, id);
+
+-- Semantic search: one embedding per opportunity (float32 BLOB, L2-normalised), per model.
+CREATE TABLE IF NOT EXISTS opportunity_embeddings (
+    opportunity_id INTEGER REFERENCES opportunities(id),
+    model          TEXT,
+    vector         BLOB,
+    PRIMARY KEY (opportunity_id, model)
+);
+
+-- Reminders. kind 'deadline' = automatic alert for a SAVED opportunity (one row per milestone, so each
+-- alert is sent once); kind 'custom' = "remind me about #26 on Friday". sent_at NULL = still pending.
+CREATE TABLE IF NOT EXISTS reminders (
+    id             INTEGER PRIMARY KEY,
+    user_id        TEXT,
+    opportunity_id INTEGER REFERENCES opportunities(id),
+    kind           TEXT CHECK (kind IN ('deadline', 'custom')),
+    remind_on      DATE,     -- custom: the day to send it; deadline: the deadline it was about
+    days_before    INTEGER,  -- deadline only: the milestone (7, 3, 1, 0)
+    note           TEXT,
+    sent_at        TIMESTAMP,
+    created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS reminders_deadline_once
+    ON reminders (user_id, opportunity_id, remind_on, days_before) WHERE kind = 'deadline';
+CREATE INDEX IF NOT EXISTS reminders_pending ON reminders (sent_at, remind_on);
+
+-- Long-term memory: short facts about the user ("already applied to Livops", "prefers online
+-- programs") that go into the agent and scoring prompts. The user sees and deletes them with /memory.
+CREATE TABLE IF NOT EXISTS user_memories (
+    id         INTEGER PRIMARY KEY,
+    user_id    TEXT,
+    text       TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS user_memories_user ON user_memories (user_id, id);
 
 CREATE TABLE IF NOT EXISTS monitored_channels (
     id               INTEGER PRIMARY KEY,
@@ -151,9 +211,19 @@ def _row_to_dict(row: aiosqlite.Row) -> dict:
     return data
 
 
+# Columns added to match_results after the first release: (name, type). init_db adds missing ones.
+MATCH_RESULT_COLUMNS = (("fit_score", "INTEGER"), ("eligibility", "TEXT"), ("eligibility_reason", "TEXT"),
+                        ("eligibility_source", "TEXT"), ("eligibility_quote", "TEXT"))
+
+
 async def init_db() -> None:
     async with _connect() as db:
         await db.executescript(SCHEMA)
+        async with db.execute("PRAGMA table_info(match_results)") as cur:
+            existing = {row["name"] for row in await cur.fetchall()}
+        for name, sql_type in MATCH_RESULT_COLUMNS:
+            if name not in existing:
+                await db.execute(f"ALTER TABLE match_results ADD COLUMN {name} {sql_type}")
         await db.commit()
 
 
@@ -213,13 +283,16 @@ async def store_match_result(opp_id: int, result: MatchResult, user_id: str) -> 
             """
             INSERT INTO match_results (
                 opportunity_id, user_id, relevance_score, match_explanation, education_flag,
-                action, passed_hard_filters, filter_failures
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                action, passed_hard_filters, filter_failures,
+                fit_score, eligibility, eligibility_reason, eligibility_source, eligibility_quote
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 opp_id, user_id, result.relevance_score, result.match_explanation,
                 result.education_flag, result.action, result.passed_hard_filters,
                 json.dumps(result.filter_failures, ensure_ascii=False),
+                result.fit_score, result.eligibility, result.eligibility_reason,
+                result.eligibility_source, result.eligibility_quote,
             ),
         )
         await db.commit()
@@ -302,8 +375,9 @@ latest_action AS (           -- the user's most recent action (saved/dismissed/.
                   WHERE opportunity_id = a.opportunity_id AND user_id = :user_id)
 )
 SELECT o.id, o.title, o.type, o.deadline_raw, o.deadline_parsed, o.country, o.apply_url,
-       o.application_fee, o.summary, o.eligible_fields, o.source_channel,
-       lm.relevance_score, lm.education_flag, la.action AS user_action
+       o.application_fee, o.summary, o.eligible_fields, o.source_channel, o.benefits, o.eligibility_requirements,
+       lm.relevance_score, lm.education_flag, lm.fit_score, lm.eligibility, lm.eligibility_reason,
+       la.action AS user_action
 FROM opportunities o
 JOIN latest_match lm ON lm.opportunity_id = o.id
 LEFT JOIN latest_action la ON la.opportunity_id = o.id
@@ -318,7 +392,7 @@ LIMIT :limit
 SEARCH_COLUMNS = ("o.title", "o.summary", "o.type", "o.eligible_fields", "o.benefits", "o.eligibility_requirements")
 
 
-def _search_terms(query: str) -> list[str]:
+def search_terms(query: str) -> list[str]:
     """Split into keywords; crude plural strip so 'internships' matches 'internship'."""
     terms = []
     for word in re.findall(r"\w+", query.lower()):
@@ -344,7 +418,7 @@ async def search_opportunities(
     params: dict = {"user_id": user_id, "type": type, "min_score": min_score, "limit": limit,
                     "channel": normalize_channel(channel)}
     clauses = []
-    for i, term in enumerate(_search_terms(query)):
+    for i, term in enumerate(search_terms(query)):
         params[f"t{i}"] = f"%{term}%"
         clauses.append("(" + " OR ".join(f"{col} LIKE :t{i}" for col in SEARCH_COLUMNS) + ")")
     sql = SEARCH_SQL.format(keyword_clause=" OR ".join(clauses) or "1 = 1")
@@ -418,6 +492,74 @@ async def get_channel_subscribers(channel_username: str) -> list[str]:
             return [row["user_id"] for row in await cur.fetchall()]
 
 
+# ---------------------------------------------------------------- embeddings (semantic search)
+
+
+async def opportunities_without_embedding(ids: list[int], model: str) -> list[dict]:
+    """Rows (id + text fields) among `ids` that have no embedding for `model` yet."""
+    if not ids:
+        return []
+    marks = ",".join("?" * len(ids))
+    async with _connect() as db:
+        async with db.execute(
+            f"""
+            SELECT o.id, o.title, o.type, o.summary, o.eligible_fields, o.benefits, o.eligibility_requirements
+            FROM opportunities o
+            WHERE o.id IN ({marks})
+              AND NOT EXISTS (SELECT 1 FROM opportunity_embeddings e WHERE e.opportunity_id = o.id AND e.model = ?)
+            """,
+            (*ids, model),
+        ) as cur:
+            return [_row_to_dict(r) for r in await cur.fetchall()]
+
+
+async def store_embeddings(model: str, vectors: dict[int, bytes]) -> None:
+    async with _connect() as db:
+        await db.executemany(
+            "INSERT OR REPLACE INTO opportunity_embeddings (opportunity_id, model, vector) VALUES (?, ?, ?)",
+            [(opp_id, model, blob) for opp_id, blob in vectors.items()],
+        )
+        await db.commit()
+
+
+async def load_embeddings(ids: list[int], model: str) -> dict[int, bytes]:
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    async with _connect() as db:
+        async with db.execute(
+            f"SELECT opportunity_id, vector FROM opportunity_embeddings WHERE model = ? AND opportunity_id IN ({marks})",
+            (model, *ids),
+        ) as cur:
+            return {r["opportunity_id"]: r["vector"] for r in await cur.fetchall()}
+
+
+# ---------------------------------------------------------------- agent chat memory
+
+
+async def add_chat_message(user_id: str, role: str, text: str, tool: str | None = None) -> None:
+    async with _connect() as db:
+        await db.execute("INSERT INTO chat_messages (user_id, role, text, tool) VALUES (?, ?, ?, ?)",
+                         (user_id, role, text, tool))
+        await db.commit()
+
+
+async def get_recent_chat(user_id: str, limit: int = 10, max_age_minutes: int = 24 * 60) -> list[dict]:
+    """The user's last `limit` messages (both roles) from the last `max_age_minutes`, oldest first.
+    The age limit keeps an old conversation from leaking into a new one."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT role, text, tool, created_at FROM chat_messages
+            WHERE user_id = ? AND created_at >= datetime('now', ?)
+            ORDER BY id DESC LIMIT ?
+            """,
+            (user_id, f"-{int(max_age_minutes)} minutes", limit),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+    return rows[::-1]
+
+
 # ---------------------------------------------------------------- notifications + feedback events
 
 DISMISS_REASONS = ("field", "cost", "eligibility", "known")  # not my field / too expensive / not eligible / seen it
@@ -465,6 +607,32 @@ async def record_event(opportunity_id: int, user_id: str, event: str, detail: st
         return cur.lastrowid
 
 
+async def get_feedback_examples(user_id: str, limit: int = 10, exclude_opportunity_id: int | None = None) -> list[dict]:
+    """The user's most recent relevance feedback, newest first: opportunities whose LATEST action is
+    'saved' or 'dismissed' (with a reason). 'Seen it already' dismissals are left out: they say nothing
+    about relevance. exclude_opportunity_id keeps a post out of its own examples (rescans, evals)."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT o.id, o.title, o.type, o.eligible_fields, o.country, o.application_fee,
+                   a.action, a.notes, a.created_at
+            FROM user_actions a JOIN opportunities o ON o.id = a.opportunity_id
+            WHERE a.user_id = :user_id
+              AND a.id = (SELECT MAX(id) FROM user_actions WHERE opportunity_id = a.opportunity_id
+                          AND user_id = :user_id)
+              AND (a.action = 'saved' OR (a.action = 'dismissed' AND COALESCE(a.notes, '') != 'reason:known'))
+              AND (:exclude IS NULL OR o.id != :exclude)
+            ORDER BY a.id DESC LIMIT :limit
+            """,
+            {"user_id": user_id, "exclude": exclude_opportunity_id, "limit": limit},
+        ) as cur:
+            rows = [_row_to_dict(r) for r in await cur.fetchall()]
+    for row in rows:
+        notes = row.pop("notes") or ""
+        row["reason"] = notes.removeprefix("reason:") if notes.startswith("reason:") else None
+    return rows
+
+
 async def set_dismiss_reason(opportunity_id: int, user_id: str, reason: str) -> bool:
     """Store why the user dismissed it, on their most recent 'dismissed' action. False if there is none."""
     if reason not in DISMISS_REASONS:
@@ -480,3 +648,174 @@ async def set_dismiss_reason(opportunity_id: int, user_id: str, reason: str) -> 
         )
         await db.commit()
         return cur.rowcount == 1
+
+
+# ---------------------------------------------------------------- reminders
+
+
+async def saved_with_deadlines(today: date) -> list[dict]:
+    """Every user's saved opportunities whose deadline_parsed is today or later (for deadline alerts)."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT o.id, o.title, o.deadline_raw, o.deadline_parsed, o.apply_url,
+                   ua.user_id, ua.created_at AS saved_at
+            FROM opportunities o JOIN user_actions ua ON ua.opportunity_id = o.id
+            WHERE ua.action = 'saved'
+              AND ua.id = (SELECT MAX(id) FROM user_actions
+                           WHERE opportunity_id = o.id AND user_id = ua.user_id)
+              AND o.deadline_parsed >= ?
+            ORDER BY ua.user_id, o.deadline_parsed
+            """,
+            (today.isoformat(),),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def claim_deadline_alert(user_id: str, opportunity_id: int, deadline: str, days_before: int) -> int | None:
+    """Reserve one deadline alert. Returns the reminder id (go ahead and send), or None if this
+    milestone was already sent. release_reminder(id) if sending fails."""
+    async with _connect() as db:
+        cur = await db.execute(
+            """
+            INSERT INTO reminders (user_id, opportunity_id, kind, remind_on, days_before, sent_at)
+            VALUES (?, ?, 'deadline', ?, ?, CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING
+            """,
+            (user_id, opportunity_id, deadline, days_before),
+        )
+        await db.commit()
+        return cur.lastrowid if cur.rowcount == 1 else None
+
+
+async def add_reminder(user_id: str, remind_on: date, opportunity_id: int | None, note: str | None) -> int:
+    async with _connect() as db:
+        cur = await db.execute(
+            "INSERT INTO reminders (user_id, opportunity_id, kind, remind_on, note) VALUES (?, ?, 'custom', ?, ?)",
+            (user_id, opportunity_id, remind_on.isoformat(), note),
+        )
+        await db.commit()
+        return cur.lastrowid
+
+
+REMINDER_SQL = """
+SELECT r.id, r.user_id, r.opportunity_id, r.remind_on, r.note, r.created_at,
+       o.title, o.deadline_raw, o.deadline_parsed, o.apply_url
+FROM reminders r LEFT JOIN opportunities o ON o.id = r.opportunity_id
+WHERE r.kind = 'custom' AND r.sent_at IS NULL
+"""
+
+
+async def get_pending_reminders(user_id: str) -> list[dict]:
+    """The user's custom reminders that haven't been sent yet, soonest first."""
+    async with _connect() as db:
+        async with db.execute(REMINDER_SQL + " AND r.user_id = ? ORDER BY r.remind_on, r.id", (user_id,)) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def due_reminders(today: date) -> list[dict]:
+    """All users' unsent custom reminders for today or earlier (earlier = the bot was offline that day)."""
+    async with _connect() as db:
+        async with db.execute(REMINDER_SQL + " AND r.remind_on <= ? ORDER BY r.remind_on, r.id",
+                              (today.isoformat(),)) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def claim_reminder(reminder_id: int) -> bool:
+    """Mark a custom reminder as sent. False = someone else already sent (or cancelled) it."""
+    async with _connect() as db:
+        cur = await db.execute("UPDATE reminders SET sent_at = CURRENT_TIMESTAMP WHERE id = ? AND sent_at IS NULL",
+                               (reminder_id,))
+        await db.commit()
+        return cur.rowcount == 1
+
+
+async def release_reminder(reminder_id: int) -> None:
+    """Sending failed: deadline alerts are deleted (re-claimed next run), custom ones become pending again."""
+    async with _connect() as db:
+        await db.execute("DELETE FROM reminders WHERE id = ? AND kind = 'deadline'", (reminder_id,))
+        await db.execute("UPDATE reminders SET sent_at = NULL WHERE id = ? AND kind = 'custom'", (reminder_id,))
+        await db.commit()
+
+
+async def cancel_reminder(user_id: str, reminder_id: int) -> bool:
+    """Delete one of the user's pending custom reminders. False if there is no such pending reminder."""
+    async with _connect() as db:
+        cur = await db.execute(
+            "DELETE FROM reminders WHERE id = ? AND user_id = ? AND kind = 'custom' AND sent_at IS NULL",
+            (reminder_id, user_id),
+        )
+        await db.commit()
+        return cur.rowcount == 1
+
+
+# ---------------------------------------------------------------- long-term memory
+
+
+async def add_memory(user_id: str, text: str) -> int | None:
+    """Store a note about the user. None if the same note (case-insensitive) is already stored."""
+    async with _connect() as db:
+        async with db.execute("SELECT 1 FROM user_memories WHERE user_id = ? AND lower(text) = lower(?)",
+                              (user_id, text)) as cur:
+            if await cur.fetchone():
+                return None
+        cur = await db.execute("INSERT INTO user_memories (user_id, text) VALUES (?, ?)", (user_id, text))
+        await db.commit()
+        return cur.lastrowid
+
+
+async def get_memories(user_id: str, limit: int | None = None) -> list[dict]:
+    """The user's notes, oldest first (with a limit: the newest `limit` of them, still oldest first)."""
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT id, text, created_at FROM user_memories WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, -1 if limit is None else limit),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+    return rows[::-1]
+
+
+async def delete_memory(user_id: str, memory_id: int) -> bool:
+    async with _connect() as db:
+        cur = await db.execute("DELETE FROM user_memories WHERE id = ? AND user_id = ?", (memory_id, user_id))
+        await db.commit()
+        return cur.rowcount == 1
+
+
+# ---------------------------------------------------------------- eligibility cache
+
+
+async def get_eligibility_check(opportunity_id: int, situation: str) -> dict | None:
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT eligibility, reason, quote, source_url, checked_at FROM eligibility_checks "
+            "WHERE opportunity_id = ? AND situation = ?", (opportunity_id, situation),
+        ) as cur:
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def store_eligibility_check(opportunity_id: int, situation: str, eligibility: str, reason: str | None,
+                                  quote: str | None, source_url: str | None) -> None:
+    async with _connect() as db:
+        await db.execute(
+            """
+            INSERT INTO eligibility_checks (opportunity_id, situation, eligibility, reason, quote, source_url)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (opportunity_id, situation) DO UPDATE SET
+                eligibility = excluded.eligibility, reason = excluded.reason, quote = excluded.quote,
+                source_url = excluded.source_url, checked_at = CURRENT_TIMESTAMP
+            """,
+            (opportunity_id, situation, eligibility, reason, quote, source_url),
+        )
+        await db.commit()
+
+
+async def get_latest_match(opportunity_id: int, user_id: str) -> dict | None:
+    """The user's most recent match result for an opportunity (fit, eligibility, filters...)."""
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT * FROM match_results WHERE opportunity_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
+            (opportunity_id, user_id),
+        ) as cur:
+            row = await cur.fetchone()
+    return _row_to_dict(row) if row else None

@@ -6,7 +6,7 @@ from typing import TypeVar
 import httpx
 from pydantic import BaseModel
 
-from config import GEMINI_MODELS, REQUEST_TIMEOUT, gemini_api_url, get_api_key
+from config import EMBED_DIM, GEMINI_EMBED_MODEL, GEMINI_MODELS, REQUEST_TIMEOUT, gemini_api_url, get_api_key
 
 logger = logging.getLogger(__name__)
 
@@ -40,22 +40,26 @@ def to_gemini_schema(schema: dict) -> dict:
     return out
 
 
-async def post_with_retries(payload: dict) -> httpx.Response:
-    """POST to Gemini, falling back through GEMINI_MODELS, then waiting and repeating the round."""
+async def post_with_retries(payload: dict | None = None, models: list[str] | None = None,
+                            method: str = "generateContent", build=None) -> httpx.Response:
+    """POST to Gemini, falling back through `models` (default GEMINI_MODELS), then waiting and repeating
+    the round. `build(model) -> payload` is for bodies that name the model (embeddings)."""
+    models = models or GEMINI_MODELS
     last_error: Exception | None = None
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         for round_no in range(1, MAX_ROUNDS + 1):
-            for model in GEMINI_MODELS:
+            for model in models:
                 try:
                     response = await client.post(
-                        gemini_api_url(model), headers={"x-goog-api-key": get_api_key()}, json=payload
+                        gemini_api_url(model, method), headers={"x-goog-api-key": get_api_key()},
+                        json=build(model) if build else payload
                     )
                 except httpx.TransportError as exc:  # includes timeouts and connection errors
                     last_error, reason = exc, type(exc).__name__
                 else:
                     if response.status_code not in FALLBACK_STATUSES:
                         response.raise_for_status()  # e.g. 400 bad request, 403 bad key: fail immediately
-                        if round_no > 1 or model != GEMINI_MODELS[0]:
+                        if round_no > 1 or model != models[0]:
                             logger.warning("Gemini answered using fallback model %s", model)
                         return response
                     last_error = httpx.HTTPStatusError(
@@ -70,6 +74,22 @@ async def post_with_retries(payload: dict) -> httpx.Response:
                 await asyncio.sleep(delay)
     assert last_error is not None
     raise last_error
+
+
+async def embed_texts(texts: list[str], task_type: str) -> list[list[float]]:
+    """Embedding vectors (EMBED_DIM floats each), in input order. task_type: 'RETRIEVAL_DOCUMENT' for
+    stored posts, 'RETRIEVAL_QUERY' for search queries. Batches of 100 (the API's limit)."""
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), 100):
+        batch = texts[start:start + 100]
+
+        def build(model: str, batch=batch) -> dict:
+            return {"requests": [{"model": f"models/{model}", "content": {"parts": [{"text": t}]},
+                                  "taskType": task_type, "outputDimensionality": EMBED_DIM} for t in batch]}
+
+        response = await post_with_retries(models=[GEMINI_EMBED_MODEL], method="batchEmbedContents", build=build)
+        vectors += [e["values"] for e in response.json()["embeddings"]]
+    return vectors
 
 
 async def generate_structured(system_prompt: str, user_text: str, output_model: type[T]) -> T:

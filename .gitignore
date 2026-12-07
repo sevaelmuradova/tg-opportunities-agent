@@ -21,3 +21,7 @@ research_notes/
 
 # planning notes, kept local
 docs/ROADMAP.md
+
+# eval set: personal labels and results
+eval_labels.json
+eval_results/

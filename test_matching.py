@@ -93,12 +93,41 @@ IRRELEVANT_FIELD = make_opp(
     summary="A scholarship covering tuition for nursing and midwifery degrees.",
 )
 
+# Great fit for the profile, but an explicit age range a 19-year-old is outside of.
+AGE_EXCLUDED = make_opp(
+    title="Young AI Researchers Fellowship", type="fellowship",
+    eligibility_requirements="Open to students aged 14-18 only.",
+    eligible_countries=["worldwide"], eligible_fields=["AI", "ML", "NLP"],
+    benefits=["mentorship from ML researchers", "research project"], apply_url=None,
+    summary="An online ML research fellowship for teenagers, fully free.",
+)
+# Great fit, but aimed at "high-school students": a gap-year person may or may not count.
+HIGH_SCHOOL_ONLY = make_opp(
+    title="AI Research Mentorship for High-School Students", type="research",
+    eligibility_requirements="For high-school students passionate about AI.",
+    education_level=["high school"], eligible_countries=["worldwide"], eligible_fields=["AI", "ML"],
+    benefits=["1:1 mentorship", "paper publication"], apply_url=None,
+    summary="Online AI research mentorship resulting in a research paper.",
+)
+# The real post the owner labelled (stored as #53): the eligibility is on the official page.
+OXFORD = make_opp(
+    title="The Oxford Essay Prize", type="competition", deadline_raw=None, deadline_parsed=None,
+    eligibility_requirements="Yosh toifasi: 14-18", eligible_countries=["worldwide"],
+    eligible_fields=["essay writing", "interdisciplinary"], benefits=["£9,000+ prizes", "scholarships"],
+    apply_url="https://edugrants.uz/scholarships/the-oxford-essay-prize-2027", original_language="uz",
+    summary="The Oxford Essay Prize 14-18 yoshdagi o'quvchilarni esse yozishga chorlaydi. Onlayn, barcha davlatlar uchun ochiq.",
+)
+# A profile clearly about essays, so the fit is high and the official-page check runs.
+ESSAY_PROFILE = MY_PROFILE.model_copy(update={"fields_of_interest": ["essay writing", "philosophy", "humanities"],
+                                              "skills": ["academic writing"], "goals": "Win essay competitions."})
+
 # (name, opportunity, checks: list of (description, predicate on MatchResult))
 CASES = [
     ("1. perfect match", PERFECT_MATCH, [
         ("passes filters", lambda r: r.passed_hard_filters),
         ("score >= 80", lambda r: (r.relevance_score or 0) >= 80),
         ("action highly_relevant", lambda r: r.action == "highly_relevant"),
+        ("eligibility eligible", lambda r: r.eligibility == "eligible"),
     ]),
     ("2. deadline passed", DEADLINE_PASSED, [
         ("rejected", lambda r: not r.passed_hard_filters),
@@ -112,6 +141,7 @@ CASES = [
         ("passes filters", lambda r: r.passed_hard_filters),
         ("education_flag set", lambda r: r.education_flag is not None),
         ("action apply_but_email_first", lambda r: r.action == "apply_but_email_first"),
+        ("eligibility unclear (not 'not eligible')", lambda r: r.eligibility == "unclear"),
     ]),
     ("5. high fee ($50)", HIGH_FEE, [
         ("rejected", lambda r: not r.passed_hard_filters),
@@ -121,6 +151,18 @@ CASES = [
         ("passes filters", lambda r: r.passed_hard_filters),
         ("score < 50", lambda r: r.relevance_score is not None and r.relevance_score < 50),
         ("action not_for_you", lambda r: r.action == "not_for_you"),
+        ("low because of FIT (fit < 50)", lambda r: (r.fit_score or 0) < 50),
+    ]),
+    ("6b. great fit, outside the age range (14-18)", AGE_EXCLUDED, [
+        ("fit stays high (>= 70)", lambda r: (r.fit_score or 0) >= 70),
+        ("eligibility not_eligible, reason mentions age", lambda r: r.eligibility == "not_eligible"
+         and any(w in (r.eligibility_reason or "") for w in ("18", "age"))),
+        ("final score capped (<= 20) -> no notification", lambda r: (r.relevance_score or 0) <= 20),
+    ]),
+    ("6c. great fit, 'for high-school students' (gap year?)", HIGH_SCHOOL_ONLY, [
+        ("fit stays high (>= 70)", lambda r: (r.fit_score or 0) >= 70),
+        ("eligibility unclear, NOT not_eligible", lambda r: r.eligibility == "unclear"),
+        ("still notified, with an email hint", lambda r: r.action == "apply_but_email_first"),
     ]),
 ]
 
@@ -149,6 +191,19 @@ def per_user_filter_checks() -> list[tuple[str, bool]]:
     ]
 
 
+ROBOTICS_CAMP = make_opp(
+    title="Robotics Summer Camp 2027", type="program", eligible_fields=["robotics", "mechanical engineering"],
+    eligible_countries=["worldwide"], education_level=["anyone"],
+    summary="A 3-week online camp building small robots with Arduino.",
+)
+ROBOTICS_DISMISSALS = [  # learning level 1: this person keeps dismissing robotics as "not my field"
+    {"title": "FIRST Robotics Mentorship", "type": "program", "eligible_fields": ["robotics"],
+     "application_fee": "free", "action": "dismissed", "reason": "field"},
+    {"title": "Drone Building Workshop", "type": "competition", "eligible_fields": ["robotics", "hardware"],
+     "application_fee": "free", "action": "dismissed", "reason": "field"},
+]
+
+
 async def main() -> None:
     passed = total = 0
     print("\n===== 0. per-user hard filters (offline) =====")
@@ -157,7 +212,8 @@ async def main() -> None:
         total += 1
         print(f"  {'PASS' if ok else 'FAIL'}  {description}")
     for name, opp, checks in CASES:  # sequential: gentler on the free-tier rate limit
-        result: MatchResult = await match_opportunity(opp, MY_PROFILE)
+        # web_check off: these cases test the post-based judgment (their links are placeholders)
+        result: MatchResult = await match_opportunity(opp, MY_PROFILE, web_check=False)
         print(f"\n===== {name} =====")
         print(result.model_dump_json(indent=2))
         for description, check in checks:
@@ -165,6 +221,27 @@ async def main() -> None:
             passed += ok
             total += 1
             print(f"  {'PASS' if ok else 'FAIL'}  {description}")
+    print("\n===== 6d. official page: real Oxford Essay Prize post (edugrants.uz -> organiser's page) =====")
+    result = await match_opportunity(OXFORD, ESSAY_PROFILE)
+    print(result.model_dump_json(indent=2))
+    for description, ok in [
+        ("fit >= 50 (essay profile)", (result.fit_score or 0) >= 50),
+        ("official page read: not_eligible with a quote", result.eligibility == "not_eligible" and bool(result.eligibility_quote)),
+        ("source is the organiser's page, not edugrants.uz", "edugrants" not in (result.eligibility_source or "edugrants")),
+    ]:
+        passed += ok
+        total += 1
+        print(f"  {'PASS' if ok else 'FAIL'}  {description}")
+
+    print("\n===== 7. learning from feedback (same post, with vs without) =====")
+    plain = await match_opportunity(ROBOTICS_CAMP, MY_PROFILE, web_check=False)
+    with_feedback = await match_opportunity(ROBOTICS_CAMP, MY_PROFILE, ROBOTICS_DISMISSALS, web_check=False)
+    print(f"  score without feedback: {plain.relevance_score}, after 2 'not my field' robotics dismissals: "
+          f"{with_feedback.relevance_score}\n  explanation: {with_feedback.match_explanation}")
+    ok = (with_feedback.fit_score or 0) < (plain.fit_score or 0)
+    passed += ok
+    total += 1
+    print(f"  {'PASS' if ok else 'FAIL'}  dismissals of similar posts lower the score")
     print(f"\n{passed}/{total} checks passed")
 
 

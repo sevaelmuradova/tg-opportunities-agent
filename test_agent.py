@@ -33,6 +33,7 @@ def scored(title: str, score: int | None, action: str, flag: str | None = None) 
 
 
 ML_DEADLINE = TODAY + timedelta(days=5)  # inside "this week"
+NEXT_FRIDAY = TODAY + timedelta(days=(4 - TODAY.weekday()) % 7 or 7)  # "on Friday" = the next Friday after today
 
 # (opportunity, match) -> IDs 1..4 in a fresh DB
 SEED = [
@@ -62,7 +63,12 @@ SEED = [
      scored("International Data Science Olympiad", None, "not_for_you")),
 ]
 
-UZBEK_HINTS = ("muddat", "dedlayn", "saqlangan", "sizning", "kun", "qoldi", "hafta", "imkoniyat", "uchun")
+UZBEK_HINTS = ("muddat", "dedlayn", "saqlangan", "sizning", "kun", "qoldi", "hafta", "imkoniyat", "uchun",
+               "eslatma", "o'rnatildi", "yuboraman", "bo'yicha", "kanal", "sababi", "olmaganingiz", "siz ")
+
+
+def _plain_apostrophes(text: str) -> str:
+    return text.replace("‘", "'").replace("’", "'").replace("`", "'")
 
 
 def ids_in(result: dict) -> list[int]:
@@ -70,7 +76,7 @@ def ids_in(result: dict) -> list[int]:
 
 
 def looks_uzbek(text: str) -> bool:
-    lowered = text.lower()
+    lowered = _plain_apostrophes(text.lower())
     return sum(hint in lowered for hint in UZBEK_HINTS) >= 2
 
 
@@ -107,6 +113,11 @@ CASES = [
         ("tool = get_opportunity_details(2)", lambda t: t.tool == "get_opportunity_details" and int(t.args.get("opportunity_id", 0)) == 2),
         ("returns #2", lambda t: t.result.get("opportunity", {}).get("id") == 2),
     ]),
+    ("save it", [  # chat memory: "it" = #2 from the previous reply
+        ENGLISH,
+        ("memory: 'save it' -> save_opportunity(2)",
+         lambda t: t.tool == "save_opportunity" and int(t.args.get("opportunity_id", 0)) == 2),
+    ]),
     ("add forensics to my interests", [
         ENGLISH,
         ("tool = update_profile(fields_of_interest)", lambda t: t.tool == "update_profile"
@@ -131,6 +142,50 @@ CASES = [
          lambda t: (v := t.result["profile_now"]["skills"]) and "IELTS 8" not in v and "Python" in v),
         ("reply invents no skills", lambda t: not any(w in t.response for w in ("SQL", "Data Analysis"))),
     ]),
+    ("remind me about #2 on Friday", [
+        ENGLISH,
+        ("tool = set_reminder(#2, next Friday)", lambda t: t.tool == "set_reminder"
+         and int(t.args.get("opportunity_id") or 0) == 2 and t.args.get("date") == NEXT_FRIDAY.isoformat()),
+        ("reminder stored", lambda t: t.result.get("ok") is True),
+        ("reply names Friday", lambda t: "friday" in t.response.lower()),
+    ]),
+    ("what reminders do I have?", [
+        ENGLISH,
+        ("tool = list_reminders", lambda t: t.tool == "list_reminders"),
+        ("lists the Friday reminder", lambda t: [r.get("opportunity_id") for r in t.result.get("reminders", [])] == [2]),
+    ]),
+    ("remember that I prefer online programs over travelling", [
+        ENGLISH,
+        ("tool = remember (not update_profile)", lambda t: t.tool == "remember"),
+        ("note stored", lambda t: t.result.get("ok") is True and "online" in t.result.get("note", "").lower()),
+    ]),
+    ("I already applied to #1", [
+        ENGLISH,
+        ("tool = mark_applied(1)", lambda t: t.tool == "mark_applied" and int(t.args.get("opportunity_id", 0)) == 1),
+    ]),
+    ("actually forget the thing about online programs", [
+        ENGLISH,
+        ("tool = forget(the online-programs note)", lambda t: t.tool == "forget" and t.result.get("ok") is True),
+    ]),
+    ("why didn't I get a notification about #3?", [
+        ENGLISH,
+        ("tool = get_opportunity_details(3)",
+         lambda t: t.tool == "get_opportunity_details" and int(t.args.get("opportunity_id", 0)) == 3),
+        ("result explains why (your_match.why)", lambda t: "why" in t.result.get("your_match", {})),
+        ("reply gives the reason (not your field / low score)",
+         lambda t: any(w in t.response.lower() for w in ("nursing", "field", "score", "interest"))),
+    ]),
+    ("explain that in russian please", [  # written in English, asks for Russian (a real bug)
+        ("reply is in Russian (Cyrillic)", lambda t: len(re.findall(r"[а-яё]", t.response.lower())) > 20),
+    ]),
+    ("can u explain in uzbek please", [
+        ("reply is in Uzbek", lambda t: looks_uzbek(t.response) and not re.search(r"[а-яё]", t.response.lower())),
+    ]),
+    ("why didn't I get #3", [  # after the Uzbek reply: back to English
+        ENGLISH,
+        ("no scores / threshold in the reason", lambda t: "threshold" not in t.response.lower()
+         and not re.search(r"\d+\s*/\s*100", t.response)),
+    ]),
     ("what's good for gap year students?", [
         ENGLISH,
         ("tool = general_question", lambda t: t.tool == "general_question"),
@@ -152,6 +207,21 @@ async def main() -> None:
     print(f"Seeded {len(SEED)} opportunities (IDs 1-{len(SEED)}); ML internship deadline {ML_DEADLINE}")
 
     passed = total = 0
+    print("\n===== semantic search (real embeddings) =====")
+    import tools
+    semantic_checks = [
+        ("'machine learning' finds #1 (says 'ML', not 'machine learning')",
+         1 in ids_in(await tools.search_opportunities(USER, "machine learning"))),
+        ("'healthcare scholarship' finds neither ML post",
+         not {1, 2} & set(ids_in(await tools.search_opportunities(USER, "healthcare scholarship")))),
+        ("'til modellari tadqiqoti' (Uzbek) finds #2 (NLP research)",
+         2 in ids_in(await tools.search_opportunities(USER, "til modellari tadqiqoti"))),
+    ]
+    for description, ok in semantic_checks:
+        passed += ok
+        total += 1
+        print(f"  {'PASS' if ok else 'FAIL'}  {description}")
+
     for message, checks in CASES:
         turn = await run_agent(USER, message)
         print(f"\n===== {message!r} =====")
@@ -162,6 +232,11 @@ async def main() -> None:
             passed += ok
             total += 1
             print(f"  {'PASS' if ok else 'FAIL'}  {description}")
+
+    ok = await db.get_memories(USER) == []
+    passed += ok
+    total += 1
+    print(f"\n  {'PASS' if ok else 'FAIL'}  memory empty again after 'forget'")
 
     profile = await db.get_user_profile(USER)
     ok = "forensics" in [f.lower() for f in profile.fields_of_interest]

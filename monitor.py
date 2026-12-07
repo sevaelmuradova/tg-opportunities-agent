@@ -1,7 +1,7 @@
 """Layer 5, Part A: channel monitor (Telethon, logged in as the owner's personal account).
 
 New post in a monitored channel -> expand hidden links -> pipeline.process_post() for every user
-monitoring that channel -> notify via the bot when relevance_score >= threshold.
+monitoring that channel -> notify via the bot when matcher.should_notify() (score >= threshold, or fits + eligibility unclear).
 
 Telethon only receives posts from channels the account has joined, so the monitor joins every
 monitored channel (on startup and when a channel is added via /channels).
@@ -18,7 +18,9 @@ from telethon.tl import types as tl
 from telethon.tl.functions.channels import JoinChannelRequest
 
 import db
+import tools
 from bot import send_notification  # bot.py never imports monitor.py, so no import cycle
+from matcher import should_notify
 from pipeline import process_post
 
 logger = logging.getLogger(__name__)
@@ -104,11 +106,21 @@ async def backfill_channel(client, channel: str, user_id: str, bot, days: int = 
 
     Silent for the user apart from the results: sends a notification (same format as live ones) for
     every post scoring >= threshold that the user hasn't seen before. Progress goes to the log only.
+    While it runs, (user_id, channel) is in tools.ACTIVE_SCANS so chat can say "still scanning".
     Returns the counts.
     """
     if await db.get_user_profile(user_id) is None:
         logger.info("Backfill %s skipped for user %s: no profile yet", channel, user_id)
         return {"scanned": 0, "matched": 0, "already_seen": 0, "failed": 0}
+    key = (user_id, channel.lower())
+    tools.ACTIVE_SCANS.add(key)
+    try:
+        return await _backfill(client, channel, user_id, bot, days, threshold)
+    finally:
+        tools.ACTIVE_SCANS.discard(key)
+
+
+async def _backfill(client, channel: str, user_id: str, bot, days: int, threshold: int) -> dict:
 
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(days=days)
@@ -131,8 +143,7 @@ async def backfill_channel(client, channel: str, user_id: str, bot, days: int = 
             logger.exception("Backfill: pipeline failed for %s/%s (user %s)", channel, message.id, user_id)
             failed += 1
             continue
-        score = result["match"]["relevance_score"]
-        if score is None or score < threshold:
+        if not should_notify(result["match"], threshold):
             continue
         if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
                                            "backfill", channel, message.id):
@@ -213,7 +224,7 @@ class ChannelMonitor:
 
             score = result["match"]["relevance_score"]
             logger.info("%s/%s -> #%s score=%s (user %s)", channel, message_id, result["opportunity_id"], score, user_id)
-            if score is None or score < self.threshold:
+            if not should_notify(result["match"], self.threshold):
                 continue
             if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
                                                "live", channel, message_id):

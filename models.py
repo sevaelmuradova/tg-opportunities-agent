@@ -62,6 +62,7 @@ class OpportunityData(BaseModel):
 # ---------- Layer 2: matching ----------
 
 MatchAction = Literal["highly_relevant", "worth_a_look", "not_for_you", "apply_but_email_first"]
+Eligibility = Literal["eligible", "not_eligible", "unclear"]
 
 
 class UserProfile(BaseModel):
@@ -80,7 +81,14 @@ class MatchResult(BaseModel):
     opportunity_title: str
     passed_hard_filters: bool
     filter_failures: list[str] = []  # e.g. ["deadline_passed: expired 2026-01-15"]
-    relevance_score: int | None = Field(default=None, ge=0, le=100)  # only set if passed filters
+    relevance_score: int | None = Field(default=None, ge=0, le=100)  # final score (only set if passed filters)
     match_explanation: str
-    education_flag: str | None = None  # eligibility concern, if any
+    education_flag: str | None = None  # eligibility doubt worth an email (set when eligibility is 'unclear')
     action: MatchAction
+    # Why the score is what it is: topic fit and eligibility are judged separately, then combined in code
+    # (matcher.decide). eligibility_source/quote are set when the official page was read (eligibility.py).
+    fit_score: int | None = Field(default=None, ge=0, le=100)
+    eligibility: Eligibility | None = None
+    eligibility_reason: str | None = None
+    eligibility_source: str | None = None
+    eligibility_quote: str | None = None

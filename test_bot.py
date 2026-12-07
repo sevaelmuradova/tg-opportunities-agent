@@ -1,9 +1,10 @@
 """Run: python test_bot.py  (offline: fake Telegram objects, temp DB, agent/pipeline stubbed - no API calls)"""
 import asyncio
+import json
 import itertools
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -16,6 +17,7 @@ from telethon.tl import types as tl
 
 import bot
 import db
+import matcher
 import monitor
 from models import MatchResult, OpportunityData
 
@@ -421,6 +423,406 @@ async def test_monitor(opp_id: int) -> None:
     check("channel nobody monitors -> ignored", await mon.handle_post("@RandomChannel", 1, text) == 0)
 
 
+async def test_phase2() -> None:
+    print("\n===== 7. Phase 2: scan status, chat memory, feedback examples, semantic search =====")
+    # --- "still scanning"
+    bot.tools.ACTIVE_SCANS.add((USER, "@abror1600"))
+    scanning = await bot.tools.search_opportunities(USER, "", channel="@Abror1600")
+    bot.tools.ACTIVE_SCANS.discard((USER, "@abror1600"))
+    check("channel search during a scan -> scan_in_progress + 'still running' note",
+          scanning.get("scan_in_progress") and "still running" in scanning["note"])
+
+    # --- chat memory
+    for role, text in [("user", "tell me about #7"), ("assistant", "#7 is an ML bootcamp..."), ("user", "save it")]:
+        await db.add_chat_message("memory-user", role, text)
+    recent = await db.get_recent_chat("memory-user", limit=2)
+    check("recent chat: last N turns, oldest first", [r["text"] for r in recent] == ["#7 is an ML bootcamp...", "save it"])
+    import aiosqlite
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        await conn.execute("UPDATE chat_messages SET created_at = datetime('now', '-2 hours') WHERE user_id = 'memory-user'")
+        await conn.commit()
+    check("turns from 2 hours ago are still remembered (24 h window)", len(await db.get_recent_chat("memory-user")) == 3)
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        await conn.execute("UPDATE chat_messages SET created_at = datetime('now', '-25 hours') WHERE user_id = 'memory-user'")
+        await conn.commit()
+    check("turns older than 24 hours are forgotten", await db.get_recent_chat("memory-user") == [])
+    other_user = await db.get_recent_chat("someone-else")
+    check("memory is per user", other_user == [])
+
+    # --- seed 3 opportunities the feedback/semantic checks share
+    async def seed(title, summary, fields, score):
+        opp = OpportunityData(title=title, type="program", deadline_raw=None, eligibility_requirements=None,
+                              eligible_countries=[], education_level=[], eligible_fields=fields, benefits=[],
+                              funding_details=None, country="online", apply_url=None, application_fee="$20",
+                              summary=summary, is_opportunity=True, original_language="en")
+        opp_id = await db.store_opportunity(opp, f"phase2 seed {title}", "@EduGrandsUz")
+        await db.store_match_result(opp_id, MatchResult(opportunity_title=title, passed_hard_filters=True,
+                                    relevance_score=score, match_explanation="x", action="worth_a_look"), "p2")
+        return opp_id
+    nets = await seed("Neural Networks Bootcamp", "Hands-on neural nets course", ["AI"], 70)
+    nurse = await seed("Nursing Scholarship", "Tuition for nursing degrees", ["nursing"], 60)
+    essay = await seed("Essay Prize", "Write about machine ethics", ["philosophy"], 55)
+
+    # --- learning level 1: feedback examples
+    await db.record_action(nets, "p2", "saved")
+    await db.record_action(nurse, "p2", "dismissed")
+    await db.set_dismiss_reason(nurse, "p2", "cost")
+    await db.record_action(essay, "p2", "dismissed")
+    await db.set_dismiss_reason(essay, "p2", "known")
+    examples = await db.get_feedback_examples("p2")
+    check("feedback: saves + dismissals with reasons, newest first; 'seen it' left out",
+          [(e["title"], e["action"], e["reason"]) for e in examples]
+          == [("Nursing Scholarship", "dismissed", "cost"), ("Neural Networks Bootcamp", "saved", None)])
+    check("feedback: a post is never its own example",
+          [e["id"] for e in await db.get_feedback_examples("p2", exclude_opportunity_id=nurse)] == [nets])
+    text = matcher.format_feedback(examples)
+    check("feedback formatted for the prompt",
+          text == "- DISMISSED (too expensive): Nursing Scholarship [program; fields: nursing; fee: $20]\n"
+                  "- SAVED: Neural Networks Bootcamp [program; fields: AI; fee: $20]")
+    await db.record_action(nurse, "p2", "saved")  # undo the dismissals so search sees all three
+    await db.record_action(essay, "p2", "saved")
+
+    # --- semantic search (embeddings stubbed: one dimension per concept)
+    concepts = {"ai": ("neural", "machine learning", " ml"), "health": ("nursing", "medicine"), "essay": ("essay", "writ")}
+
+    async def fake_embed(texts, task_type):
+        return [[1.0 if any(w in f" {t.lower()}" for w in words) else 0.0 for words in concepts.values()] + [0.05]
+                for t in texts]
+
+    with patch("semantic.embed_texts", fake_embed):
+        found = await bot.tools.search_opportunities("p2", "machine learning")
+    ids = [o["id"] for o in found["opportunities"]]
+    check("semantic: finds 'Neural Networks Bootcamp' for 'machine learning' (no shared keyword)", nets in ids)
+    check("semantic: keeps the exact keyword hit ('machine' ethics essay)", essay in ids)
+    check("semantic: drops the unrelated post (nursing)", nurse not in ids)
+    check("semantic: best meaning match ranked first", ids[0] == nets)
+    with patch("semantic.embed_texts", AsyncMock(side_effect=RuntimeError("embedding API down"))):
+        fallback = await bot.tools.search_opportunities("p2", "machine learning")
+    check("embedding API down -> keyword search still answers", [o["id"] for o in fallback["opportunities"]] == [essay])
+
+
+async def sql(query: str, params=()) -> None:
+    import aiosqlite
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        await conn.execute(query, params)
+        await conn.commit()
+
+
+def sent_to(fake_bot, chat_id: int) -> list[str]:
+    return [c.kwargs["text"] for c in fake_bot.send_message.call_args_list if c.kwargs.get("chat_id") == chat_id]
+
+
+async def test_reminders() -> None:
+    import reminders
+    import tools
+    print("\n===== 8. Reminders: automatic deadline alerts for saved posts + 'remind me on...' =====")
+    check("milestones: 10 days -> none, 7/5 -> 7, 3/2 -> 3, 1 -> 1, 0 -> 0",
+          [reminders.milestone(d) for d in (10, 7, 5, 3, 2, 1, 0)] == [None, 7, 7, 3, 3, 1, 0])
+
+    uid, chat = "424242", 424242
+    today = date.today()
+
+    async def seed(title, deadline):
+        opp = OpportunityData(title=title, type="scholarship", deadline_raw=str(deadline), eligibility_requirements=None,
+                              eligible_countries=[], education_level=[], eligible_fields=[], benefits=[],
+                              funding_details=None, country="online", apply_url="https://apply.example", application_fee=None,
+                              summary="x", is_opportunity=True, original_language="en", deadline_parsed=deadline)
+        return await db.store_opportunity(opp, f"reminder seed {title}", "@EduGrandsUz")
+
+    livops = await seed("Livops Fellowship", today + timedelta(days=5))
+    later = await seed("Far Away Grant", today + timedelta(days=40))
+    fresh = await seed("Just Saved Prize", today + timedelta(days=2))
+    gone = await seed("Dismissed Camp", today + timedelta(days=1))
+    for opp_id in (livops, later, fresh, gone):
+        await db.record_action(opp_id, uid, "saved")
+    await db.record_action(gone, uid, "dismissed")
+    await sql("UPDATE user_actions SET created_at = datetime('now', '-2 days') WHERE user_id = ? AND opportunity_id != ?",
+              (uid, fresh))
+
+    fake = AsyncMock()
+    morning = datetime.combine(today, datetime.min.time()).replace(hour=reminders.REMINDER_HOUR)
+    check("before REMINDER_HOUR nothing is sent",
+          await reminders.check_once(fake, morning - timedelta(hours=1)) == 0 and not sent_to(fake, chat))
+    await reminders.check_once(fake, morning)
+    texts = sent_to(fake, chat)
+    check("saved post 5 days out -> one alert 'closes in 5 days'",
+          len(texts) == 1 and "Livops Fellowship" in texts[0] and "closes in 5 days" in texts[0])
+    check("no alert for: 40 days out, saved minutes ago, saved-then-dismissed",
+          not any(t in texts[0] for t in ("Far Away", "Just Saved", "Dismissed Camp")))
+    markup = fake.send_message.call_args.kwargs["reply_markup"]
+    check("alert has [I applied ✓] [Details] buttons",
+          [b[1] for b in buttons(markup)] == [f"applied:{livops}", f"details:{livops}"])
+    fake.reset_mock()
+    await reminders.check_once(fake, morning + timedelta(hours=3))
+    check("same milestone is never sent twice", not sent_to(fake, chat))
+
+    await reminders.send_deadline_alerts(fake, today + timedelta(days=1))  # 4 days left: still the 7-day milestone
+    check("4 days left: 7-day alert already sent -> quiet", not sent_to(fake, chat))
+    await reminders.send_deadline_alerts(fake, today + timedelta(days=2))  # 3 days left
+    check("3 days left -> new alert", any("closes in 3 days" in t for t in sent_to(fake, chat)))
+    fake.reset_mock()
+    fake.send_message.side_effect = TimedOut()
+    await reminders.send_deadline_alerts(fake, today + timedelta(days=4))  # 1 day left, network down
+    fake.send_message.side_effect = None
+    fake.reset_mock()
+    await reminders.send_deadline_alerts(fake, today + timedelta(days=4))
+    check("network failure -> alert retried at the next check", any("closes tomorrow" in t for t in sent_to(fake, chat)))
+
+    # "I applied" button -> no more alerts for it
+    update, context = make_update(callback_data=f"applied:{livops}"), make_context()
+    update.effective_user.id = chat
+    await bot.button(update, context)
+    fake.reset_mock()
+    await reminders.send_deadline_alerts(fake, today + timedelta(days=5))  # deadline day
+    check("after 'I applied': no deadline-day alert, and it left /saved",
+          not sent_to(fake, chat) and livops not in [o["id"] for o in (await tools.get_saved(uid))["opportunities"]])
+
+    # --- custom reminders (the agent's set_reminder tool)
+    check("set_reminder: past date -> error", "error" in await tools.set_reminder(uid, str(today - timedelta(days=1)), livops))
+    check("set_reminder: not a date -> error", "error" in await tools.set_reminder(uid, "Friday", livops))
+    check("set_reminder: no opportunity and no note -> error", "error" in await tools.set_reminder(uid, str(today)))
+    check("set_reminder: unknown #ID -> error", "error" in await tools.set_reminder(uid, str(today), 99999))
+    after = await tools.set_reminder(uid, str(today + timedelta(days=50)), later)
+    check("set_reminder after the deadline -> ok + warning", after.get("ok") and "warning" in after)
+    now = await tools.set_reminder(uid, str(today), later, "email the professor")
+    soon = await tools.set_reminder(uid, str(today + timedelta(days=3)), None, "buy IELTS voucher")
+    listed = await tools.list_reminders(uid)
+    check("list_reminders: 3 pending, soonest first",
+          [r["reminder_id"] for r in listed["reminders"]] == [now["reminder_id"], soon["reminder_id"], after["reminder_id"]])
+
+    fake.reset_mock()
+    await reminders.send_custom_reminders(fake, today)
+    texts = sent_to(fake, chat)
+    check("due reminder sent: note + #ID + deadline", len(texts) == 1 and "email the professor" in texts[0]
+          and f"#{later}" in texts[0] and "days left" in texts[0])
+    fake.reset_mock()
+    await reminders.send_custom_reminders(fake, today)
+    check("a sent reminder is not sent again; future ones wait", not sent_to(fake, chat))
+    check("sent reminders leave the pending list", now["reminder_id"] not in
+          [r["reminder_id"] for r in (await tools.list_reminders(uid))["reminders"]])
+    await reminders.send_custom_reminders(fake, today + timedelta(days=3))
+    check("note-only reminder sent on its day, without buttons",
+          any("buy IELTS voucher" in t for t in sent_to(fake, chat)) and fake.send_message.call_args.kwargs["reply_markup"] is None)
+
+    check("cancel_reminder: someone else's / unknown -> error", "error" in await tools.cancel_reminder("999", after["reminder_id"]))
+    update, context = make_update(callback_data=f"rmrem:{after['reminder_id']}"), make_context()
+    update.effective_user.id = chat
+    await bot.button(update, context)
+    check("Cancel button removes it; the list is redrawn",
+          (await tools.list_reminders(uid))["count"] == 0
+          and "No reminders scheduled" in update.callback_query.edit_message_text.call_args.args[0])
+    update, context = make_update("/reminders"), make_context()
+    update.effective_user.id = chat
+    await bot.reminders_cmd(update, context)
+    check("/reminders explains the automatic alerts", "automatic deadline alerts" in update.message.last_reply())
+
+    fake.reset_mock()
+    fake.send_message.side_effect = __import__("telegram").error.Forbidden("bot was blocked by the user")
+    blocked = await tools.set_reminder(uid, str(today), None, "blocked test")
+    await reminders.send_custom_reminders(fake, today)
+    fake.send_message.side_effect = None
+    fake.reset_mock()
+    await reminders.send_custom_reminders(fake, today)
+    check("user blocked the bot -> dropped, not retried forever", not sent_to(fake, chat) and blocked["ok"])
+
+
+async def test_memory() -> None:
+    import agent
+    import tools
+    print("\n===== 9. Long-term memory notes + /memory =====")
+    uid, chat = "434343", 434343
+    first = await tools.remember(uid, "Already applied to  Livops (#26)")
+    check("remember: stored, whitespace tidied", first.get("ok") and first["note"] == "Already applied to Livops (#26)")
+    check("remember: same note again -> already_known, not duplicated",
+          (await tools.remember(uid, "already applied to livops (#26)")).get("already_known")
+          and len(await db.get_memories(uid)) == 1)
+    check("remember: too long -> error", "error" in await tools.remember(uid, "x" * 400))
+    second = await tools.remember(uid, "Prefers online programs")
+    check("memories are per user", await db.get_memories("someone-else") == [])
+    check("format for prompts: [ID] text",
+          agent.format_memories(await db.get_memories(uid))
+          == f"- [{first['memory_id']}] Already applied to Livops (#26)\n- [{second['memory_id']}] Prefers online programs")
+    check("forget: unknown ID -> error with the notes", len((await tools.forget(uid, 99999)).get("notes", [])) == 2)
+    check("forget: someone else's note -> error", "error" in await tools.forget("999", first["memory_id"]))
+
+    update, context = make_update("/memory"), make_context()
+    update.effective_user.id = chat
+    await bot.memory_cmd(update, context)
+    reply = update.message.last_reply()
+    markup = update.message.reply_text.call_args.kwargs["reply_markup"]
+    check("/memory lists the notes with Forget buttons", "Prefers online programs" in reply
+          and [b[1] for b in buttons(markup)] == [f"rmmem:{first['memory_id']}", f"rmmem:{second['memory_id']}"])
+    update, context = make_update(callback_data=f"rmmem:{first['memory_id']}"), make_context()
+    update.effective_user.id = chat
+    await bot.button(update, context)
+    check("Forget button deletes the note", [m["text"] for m in await db.get_memories(uid)] == ["Prefers online programs"])
+
+    captured = {}
+
+    async def fake_generate(system, text, model):
+        captured["text"] = text
+        return matcher.LLMScore(fit_score=40, eligibility="eligible", eligibility_rule="none", eligibility_reason="r",
+                                match_explanation="x")
+    with patch("matcher.generate_structured", fake_generate):
+        await matcher.llm_score(OpportunityData(title="Offline camp", type="program", deadline_raw=None,
+                                eligibility_requirements=None, eligible_countries=[], education_level=[],
+                                eligible_fields=[], benefits=[], funding_details=None, country="Germany",
+                                apply_url=None, application_fee=None, summary="x", is_opportunity=True,
+                                original_language="en"), bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year", fields_of_interest=[], skills=[], languages=[], goals="x"), notes=["Prefers online programs"])
+    check("scoring prompt includes the memory notes",
+          "NOTES ABOUT THE PERSON:\n- Prefers online programs" in captured["text"])
+
+
+async def test_eligibility() -> None:
+    import eligibility
+    print("\n===== 10. Fit vs eligibility + official-page check =====")
+    check("decide: not eligible -> capped at 20, not_for_you", matcher.decide(90, "not_eligible", "r")[:2] == (20, "not_for_you"))
+    check("decide: unclear + fit -> email-first, keeps score, flag has the reason",
+          matcher.decide(75, "unclear", "High-school only.") == (75, "apply_but_email_first",
+                                                                 f"High-school only. {matcher.EMAIL_HINT}"))
+    def judged(verdict, rule):
+        return matcher.LLMScore(fit_score=80, eligibility=verdict, eligibility_rule=rule, eligibility_reason="r",
+                                match_explanation="x")
+    gap = bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year", fields_of_interest=[], skills=[],
+                          languages=[], goals="x")
+    check("gap year + 'not eligible' by EDUCATION (post only) -> unclear",
+          matcher.post_verdict(judged("not_eligible", "education"), gap)[0] == "unclear")
+    check("gap year + 'not eligible' by AGE -> stays not eligible",
+          matcher.post_verdict(judged("not_eligible", "age"), gap)[0] == "not_eligible")
+    check("undergraduate + 'not eligible' by education -> stays not eligible",
+          matcher.post_verdict(judged("not_eligible", "education"), gap.model_copy(update={"education_level": "masters"}))[0]
+          == "not_eligible")
+    check("should_notify: score >= threshold",
+          matcher.should_notify({"relevance_score": 70, "eligibility": "eligible", "fit_score": 70}, 60))
+    check("should_notify: unclear + fit 55 (below threshold 60) -> still notified",
+          matcher.should_notify({"relevance_score": 55, "eligibility": "unclear", "fit_score": 55}, 60))
+    check("should_notify: unclear but off-topic (fit 40) / not eligible / eligible 55 -> silent",
+          not any(matcher.should_notify(m, 60) for m in (
+              {"relevance_score": 40, "eligibility": "unclear", "fit_score": 40},
+              {"relevance_score": 20, "eligibility": "not_eligible", "fit_score": 90},
+              {"relevance_score": 55, "eligibility": "eligible", "fit_score": 55})))
+    check("decide: eligible -> highly_relevant / worth_a_look by fit",
+          [matcher.decide(f, "eligible", "r")[1] for f in (85, 60, 30)] == ["highly_relevant", "worth_a_look", "not_for_you"])
+
+    profile = bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year", fields_of_interest=["essays"],
+                              skills=[], languages=["English"], goals="x")
+    opp = OpportunityData(title="Oxford Essay Prize", type="competition", deadline_raw=None, eligibility_requirements="Ages 14-18",
+                          eligible_countries=[], education_level=[], eligible_fields=["writing"], benefits=[],
+                          funding_details=None, country="online", apply_url="https://edugrants.uz/scholarships/oxford",
+                          application_fee=None, summary="x", is_opportunity=True, original_language="en")
+    aggregator_html = ('<a href="https://t.me/edugrants">tg</a><a href="https://apply.essayprize.uk/registration">Apply</a>'
+                       '<a href="https://edugrants.uz/other">more</a><a href="https://www.instagram.com/x">ig</a>')
+
+    class FakeHttp:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url): return SimpleNamespace(text=aggregator_html)
+
+    with patch("eligibility.httpx.AsyncClient", FakeHttp):
+        urls = await eligibility.candidate_urls(opp, "Details: https://t.me/edugrantsuz/5 and https://essayprize.uk/faq.")
+    check("candidate pages: aggregator expanded to the official link, social links dropped",
+          urls == ["https://apply.essayprize.uk/registration", "https://edugrants.uz/scholarships/oxford",
+                   "https://essayprize.uk/faq"])
+
+    def gemini_reply(answer: dict, read: list[str]):
+        body = {"candidates": [{"content": {"parts": [{"text": "```json\n" + json.dumps(answer) + "\n```"}]},
+                                "urlContextMetadata": {"urlMetadata": [
+                                    {"retrievedUrl": u, "urlRetrievalStatus": "URL_RETRIEVAL_STATUS_SUCCESS"} for u in read]}}]}
+        return AsyncMock(return_value=SimpleNamespace(json=lambda: body))
+
+    no = {"eligibility": "not_eligible", "reason": "Ages 14 to 18; you are 19.", "quote": "students (aged 14 to 18)",
+          "source_url": "https://apply.essayprize.uk/registration"}
+    with patch("eligibility.post_with_retries", gemini_reply(no, ["https://apply.essayprize.uk/registration"])):
+        verdict = await eligibility.read_pages(opp, profile, urls)
+    check("page verdict with a quote from a page that was read -> accepted",
+          verdict.eligibility == "not_eligible" and verdict.quote == "students (aged 14 to 18)")
+    with patch("eligibility.post_with_retries", gemini_reply(no, [])):
+        verdict = await eligibility.read_pages(opp, profile, urls)
+    check("verdict citing a page that was NOT retrieved -> downgraded to unclear", verdict.eligibility == "unclear")
+
+    # full flow: the post looks unclear ("for high-school students"), the official page says gap-year is fine
+    opp_id = await db.store_opportunity(opp, "eligibility seed", "@EduGrandsUz")
+    llm = AsyncMock(return_value=matcher.LLMScore(fit_score=82, eligibility="unclear", eligibility_rule="education",
+                    eligibility_reason="For high-school students; you finished school.", match_explanation="Fits your essays."))
+    yes = {"eligibility": "eligible", "reason": "Gap-year students may apply.", "quote": "Gap year students are welcome",
+           "source_url": "https://apply.essayprize.uk/registration"}
+    page = gemini_reply(yes, ["https://apply.essayprize.uk/registration"])
+    with patch("matcher.llm_score", llm), patch("eligibility.post_with_retries", page), \
+            patch("eligibility.httpx.AsyncClient", FakeHttp):
+        first = await matcher.match_opportunity(opp, profile, opportunity_id=opp_id)
+        second = await matcher.match_opportunity(opp, profile, opportunity_id=opp_id)
+    check("official page overrides 'unclear' -> eligible, score = fit, with quote + source",
+          (first.eligibility, first.relevance_score, first.action, first.eligibility_quote) ==
+          ("eligible", 82, "highly_relevant", "Gap year students are welcome"))
+    check("page read once per post (second scoring uses the cache)", page.await_count == 1 and second.eligibility == "eligible")
+    low = AsyncMock(return_value=matcher.LLMScore(fit_score=30, eligibility="unclear", eligibility_rule="none", eligibility_reason="r",
+                                                  match_explanation="Off-topic."))
+    other = gemini_reply(yes, ["https://apply.essayprize.uk/registration"])
+    with patch("matcher.llm_score", low), patch("eligibility.post_with_retries", other):
+        off_topic = await matcher.match_opportunity(opp, profile.model_copy(update={"age": 20}), opportunity_id=opp_id)
+    check("no page check for posts that don't fit (saves calls)", other.await_count == 0 and off_topic.action == "not_for_you")
+    with patch("matcher.llm_score", llm), patch("eligibility.post_with_retries", AsyncMock(side_effect=RuntimeError("quota"))), \
+            patch("eligibility.httpx.AsyncClient", FakeHttp):
+        down = await matcher.match_opportunity(opp, profile.model_copy(update={"age": 21}), opportunity_id=opp_id)
+    check("page check fails -> keeps the post's 'unclear' + email hint", down.action == "apply_but_email_first"
+          and matcher.EMAIL_HINT in down.education_flag)
+
+    match_id = await db.store_match_result(opp_id, first, USER)
+    text = bot.format_score({"opportunity_id": opp_id, "match_result_id": match_id, "opportunity": opp.model_dump(mode="json"),
+                             "match": first.model_dump(mode="json")})
+    check("notification shows fit + eligibility separately, with the quote",
+          text.startswith("🎯 Fit 82/100 · ✅ Eligible") and "Gap-year students may apply." in text
+          and "“Gap year students are welcome” (https://apply.essayprize.uk/registration)" in text)
+    unclear = first.model_copy(update={"eligibility": "unclear", "eligibility_quote": None, "eligibility_source": None,
+                                       "education_flag": f"For high-school students. {matcher.EMAIL_HINT}"})
+    text = bot.format_score({"opportunity_id": opp_id, "opportunity": opp.model_dump(mode="json"),
+                             "match": unclear.model_dump(mode="json")})
+    # "why didn't I get #N?" -> details include how it was judged
+    import tools
+    no_page = first.model_copy(update={"fit_score": 90, "relevance_score": 20, "eligibility": "not_eligible",
+                                       "eligibility_reason": "Ages 14-18 only; you are 19.",
+                                       "eligibility_quote": "students (aged 14 to 18)",
+                                       "eligibility_source": "https://apply.essayprize.uk/registration"})
+    await db.store_match_result(opp_id, no_page, USER)
+    why = (await tools.get_opportunity_details(USER, opp_id))["your_match"]
+    check("details: not notified because not eligible, with reason + quote + source",
+          not why["notified"] and "not eligible" in why["why"] and why["eligibility_quote"] == "students (aged 14 to 18)"
+          and "14-18" in why["eligibility_reason"])
+    await db.claim_notification(opp_id, USER, None, "live")
+    check("details: no score or threshold in the answer (only the concrete reason)",
+          "score" not in why and "fit_score" not in why and "threshold" not in why["why"])
+    import agent
+    cases = {"explain all of that in russian please": "Russian", "in RUSSIAN PLEASE": "Russian",
+             "can u explain in uzbek please": "Uzbek", "ruscha": "Russian", "на русском пожалуйста": "Russian",
+             "o'zbekcha tushuntir": "Uzbek", "explain that in english please": "English",
+             "do I need English for #3?": None, "show me Russian language olympiads": None, "why did i not get #53": None}
+    check("explicit language requests detected; a language merely mentioned is not a request",
+          all(agent.requested_language(m) == want for m, want in cases.items()))
+    check("explicit request beats the English guard",
+          "Russian" in agent._language_line("explain all of that in russian please"))
+    check("'why did i not get #53' is clearly English (guard has common words)", agent._clearly_english("why did i not get #53"))
+    check("details: notified -> says so", (await tools.get_opportunity_details(USER, opp_id))["your_match"]["notified"])
+    check("details: never scored for this user -> explains",
+          "never scored" in (await tools.get_opportunity_details("777", opp_id))["your_match"]["why"])
+    filtered = MatchResult(opportunity_title="x", passed_hard_filters=False, filter_failures=["fee_too_high: $50"],
+                           match_explanation="Rejected", action="not_for_you")
+    await db.store_match_result(opp_id, filtered, "778")
+    check("details: hard-filtered -> names the rule",
+          "fee_too_high" in (await tools.get_opportunity_details("778", opp_id))["your_match"]["why"])
+
+    fake_bot = AsyncMock()
+    await bot.set_commands(fake_bot)
+    calls = fake_bot.set_my_commands.call_args_list
+    check("'/' menu: default + Uzbek + Russian, every command with a description",
+          [c.kwargs["language_code"] for c in calls] == [None, "uz", "ru"]
+          and all([cmd.command for cmd in c.args[0]] == list(bot.COMMANDS) and all(cmd.description for cmd in c.args[0])
+                  for c in calls))
+    check("unclear notification: warning + 'email the organisers' + link to the rules",
+          "⚠️ Eligibility unclear" in text and "email the organisers" in text
+          and "Rules / contact: https://edugrants.uz/scholarships/oxford" in text)
+
+
 class FakeClient:
     """Stands in for TelegramClient: iter_messages yields the given posts newest first, like Telethon."""
     def __init__(self, posts):
@@ -460,12 +862,14 @@ async def test_backfill() -> None:
 
     async def fake_pipeline(text, channel, user_id):
         """Like process_post: stores a match row for the user and returns the result."""
+        scanning_flags.append((user_id, channel.lower()) in bot.tools.ACTIVE_SCANS)
         title = next(t for t in scores if text.startswith(t))
         match = MatchResult(opportunity_title=title, passed_hard_filters=True, relevance_score=scores[title],
                             match_explanation="x", action="worth_a_look")
         await db.store_match_result(opp_ids[title], match, user_id)
         return {"opportunity_id": opp_ids[title], "opportunity": {"title": title}, "match": match.model_dump()}
 
+    scanning_flags = []  # was the scan registered as running at each pipeline call?
     events = []  # order of everything sent to the user
     fake_bot = AsyncMock()
     fake_bot.send_message.side_effect = lambda **kw: events.append(("summary", kw["text"]))
@@ -494,6 +898,8 @@ async def test_backfill() -> None:
               args[0] is fake_bot and args[1] == USER and args[2] == "ML Internship. Apply: Havola"
               and args[3][0].type == MessageEntity.TEXT_LINK and args[4:6] == ("@EduGrandsUz", 102))
         check("returns the counts", counts == {"scanned": 3, "matched": 2, "already_seen": 0, "failed": 0})
+        check("scan registered as running while it works, cleared after",
+              scanning_flags and all(scanning_flags) and not bot.tools.ACTIVE_SCANS)
 
         events.clear()
         counts = await monitor.backfill_channel(FakeClient(posts), "@EduGrandsUz", USER, fake_bot, days=3)
@@ -566,6 +972,10 @@ async def main() -> None:
     await test_callbacks(opp_id)
     await test_monitor(opp_id)
     await test_backfill()
+    await test_phase2()
+    await test_reminders()
+    await test_memory()
+    await test_eligibility()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

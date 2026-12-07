@@ -3,22 +3,32 @@
 Every tool takes user_id first (injected by the agent, never chosen by the model) and returns a
 JSON-serializable dict. Problems are returned as {"error": "..."} so the agent can explain them.
 """
+import logging
 import re
-from datetime import date
+from datetime import date, timedelta
 
 from pydantic import ValidationError
 
 import db
+import matcher
+import semantic
 from models import UserProfile
 
+logger = logging.getLogger(__name__)
+_date = date  # set_reminder has a parameter named `date`, which hides the class inside it
+
 LIST_PROFILE_FIELDS = {"fields_of_interest", "skills", "languages"}
+# Backfills currently running, as (user_id, channel lowercased); maintained by monitor.backfill_channel.
+# In memory on purpose: a restart stops every scan anyway.
+ACTIVE_SCANS: set[tuple[str, str]] = set()
 NONE_WORDS = {"none", "null", "no limit", "unlimited", ""}
 
 
 def _brief(opp: dict) -> dict:
     """The fields worth showing in a list view."""
     keys = ("id", "title", "type", "deadline_raw", "deadline_parsed", "country", "application_fee",
-            "summary", "apply_url", "source_channel", "relevance_score", "education_flag", "saved_notes")
+            "summary", "apply_url", "source_channel", "relevance_score", "education_flag", "fit_score", "eligibility",
+            "eligibility_reason", "saved_notes")
     return {k: opp[k] for k in keys if opp.get(k) is not None}
 
 
@@ -32,14 +42,27 @@ async def _require_opportunity(opportunity_id: int) -> dict:
 async def search_opportunities(user_id: str, query: str = "", type: str | None = None, min_score: int = 50,
                                channel: str | None = None) -> dict:
     channel = db.normalize_channel(channel)
-    results = await db.search_opportunities(user_id, query or "", type, int(min_score), channel=channel)
+    results = None
+    if (query or "").strip():
+        try:  # semantic: rank everything that passes the filters by meaning
+            candidates = await db.search_opportunities(user_id, "", type, int(min_score), limit=200, channel=channel)
+            results = await semantic.rank(query, candidates)
+        except Exception as exc:  # embedding API down/unavailable -> plain keyword search
+            # (exc.__class__, not type(exc): the `type` parameter shadows the builtin here)
+            logger.warning("Semantic search failed (%s: %s); using keyword search", exc.__class__.__name__, exc)
+    if results is None:
+        results = await db.search_opportunities(user_id, query or "", type, int(min_score), channel=channel)
     out = {"query": query, "type": type, "min_score": min_score,
            "count": len(results), "opportunities": [_brief(o) for o in results]}
     if channel:
         # Only already-processed posts are searchable. Spell out which case this is, so the reply
         # can't confuse "nothing relevant" with "nothing from this channel has been scanned yet".
         stored = await db.count_channel_opportunities(channel)
-        if not stored:
+        if (user_id, channel.lower()) in ACTIVE_SCANS:
+            note = (f"A scan of the last 30 days of {channel} is still running ({stored} posts processed so "
+                    "far), so results are incomplete. Tell the user to ask again in a few minutes.")
+            out["scan_in_progress"] = True
+        elif not stored:
             note = (f"No posts from {channel} have been processed yet. Chat can't fetch channel history; "
                     "re-adding the channel in /channels scans its last 30 days (takes a few minutes).")
         elif not results:
@@ -76,7 +99,35 @@ async def get_opportunity_details(user_id: str, opportunity_id: int, source: str
         return {"error": str(exc)}
     await db.record_event(opp["id"], user_id, "details_viewed", source)
     opp.pop("raw_text", None)  # the structured fields already cover it; keeps the prompt small
-    return {"opportunity": opp}
+    return {"opportunity": opp, "your_match": await _match_summary(user_id, opp["id"])}
+
+
+async def _match_summary(user_id: str, opportunity_id: int) -> dict:
+    """How this post was judged for the user, and why they were or weren't notified: answers
+    "why didn't I get #53?"."""
+    match = await db.get_latest_match(opportunity_id, user_id)
+    notified = await db.was_notified(opportunity_id, user_id)
+    if match is None:
+        return {"notified": notified, "why": "This post was never scored for you (it came from a channel you "
+                "don't follow, or before you set up your profile)."}
+    # No scores/threshold here on purpose: the user wants the concrete reason (age limit, wrong field...).
+    out = {"notified": notified,
+           "eligibility": match["eligibility"], "eligibility_reason": match["eligibility_reason"],
+           "eligibility_quote": match["eligibility_quote"], "eligibility_source": match["eligibility_source"],
+           "fit_explanation": match["match_explanation"], "scored_at": match["created_at"]}
+    if not match["passed_hard_filters"]:
+        out["why"] = "Rejected by a hard rule before scoring: " + "; ".join(match["filter_failures"] or [])
+    elif notified:
+        out["why"] = "You were notified about it."
+    elif match["eligibility"] == "not_eligible":
+        out["why"] = "Not notified: you're not eligible (see eligibility_reason / eligibility_quote)."
+    elif match["fit_score"] is not None and match["fit_score"] < matcher.FIT_MIN:
+        out["why"] = "Not notified: it doesn't fit your interests and goals well enough (see fit_explanation)."
+    elif match["fit_score"] is None:  # scored before fit/eligibility were separate: the reason is in the explanation
+        out["why"] = "Not notified: the reason is in fit_explanation (it may be eligibility, e.g. age, or the field)."
+    else:
+        out["why"] = "Not notified: it fits only partly (see fit_explanation)."
+    return {k: v for k, v in out.items() if v is not None}
 
 
 async def _record(user_id: str, opportunity_id: int, action: str) -> dict:
@@ -95,6 +146,11 @@ async def save_opportunity(user_id: str, opportunity_id: int) -> dict:
 
 async def dismiss_opportunity(user_id: str, opportunity_id: int) -> dict:
     return await _record(user_id, opportunity_id, "dismissed")
+
+
+async def mark_applied(user_id: str, opportunity_id: int) -> dict:
+    """The user applied: it leaves /saved and gets no more deadline alerts."""
+    return await _record(user_id, opportunity_id, "applied")
 
 
 def _items(value: str) -> list[str]:
@@ -175,6 +231,93 @@ async def general_question(user_id: str, question: str) -> dict:
     return {"question": question, "profile": profile.model_dump() if profile else None}
 
 
+# ---------------------------------------------------------------- reminders
+
+MAX_REMINDER_DAYS = 366
+
+
+def _reminder_brief(r: dict) -> dict:
+    out = {"reminder_id": r["id"], "remind_on": r["remind_on"], "note": r.get("note")}
+    if r.get("opportunity_id"):
+        out |= {"opportunity_id": r["opportunity_id"], "title": r.get("title"), "deadline_parsed": r.get("deadline_parsed")}
+    return {k: v for k, v in out.items() if v is not None}
+
+
+async def set_reminder(user_id: str, date: str, opportunity_id: int | None = None, note: str | None = None) -> dict:
+    """date = ISO 'YYYY-MM-DD' (the model resolves 'Friday', 'in 3 days' using today's date). Reminders are
+    sent once, on that day, from the morning (reminders.REMINDER_HOUR); there is no time of day."""
+    try:
+        day = _date.fromisoformat(str(date).strip())
+    except ValueError:
+        return {"error": f"'{date}' is not a date; expected YYYY-MM-DD"}
+    today = _date.today()
+    if day < today:
+        return {"error": f"{day} is in the past (today is {today})"}
+    if day > today + timedelta(days=MAX_REMINDER_DAYS):
+        return {"error": "Reminders can be set at most a year ahead"}
+    opp = None
+    if opportunity_id not in (None, "", 0):
+        try:
+            opp = await _require_opportunity(opportunity_id)
+        except LookupError as exc:
+            return {"error": str(exc)}
+    note = (note or "").strip()[:300] or None
+    if opp is None and note is None:
+        return {"error": "Nothing to remind about: give an opportunity ID or a note"}
+    reminder_id = await db.add_reminder(user_id, day, opp["id"] if opp else None, note)
+    out = {"ok": True, "reminder_id": reminder_id, "remind_on": day.isoformat(), "days_from_today": (day - today).days,
+           "note": note, "delivery": "sent in the morning of that day"}
+    if opp:
+        out |= {"opportunity_id": opp["id"], "title": opp["title"], "deadline_parsed": opp["deadline_parsed"]}
+        if opp["deadline_parsed"] and day > _date.fromisoformat(opp["deadline_parsed"]):
+            out["warning"] = f"The reminder is after the deadline ({opp['deadline_parsed']})"
+    return out
+
+
+async def list_reminders(user_id: str) -> dict:
+    pending = await db.get_pending_reminders(user_id)
+    return {"today": _date.today().isoformat(), "count": len(pending),
+            "reminders": [_reminder_brief(r) for r in pending],
+            "automatic": "Saved opportunities also get automatic deadline alerts 7, 3 and 1 days before and on the day."}
+
+
+async def cancel_reminder(user_id: str, reminder_id: int) -> dict:
+    if await db.cancel_reminder(user_id, int(reminder_id)):
+        return {"ok": True, "cancelled_reminder_id": int(reminder_id)}
+    return {"error": f"No pending reminder with ID {reminder_id}", "pending": [
+        _reminder_brief(r) for r in await db.get_pending_reminders(user_id)]}
+
+
+# ---------------------------------------------------------------- long-term memory
+
+MAX_MEMORIES = 50
+MAX_MEMORY_CHARS = 300
+
+
+async def remember(user_id: str, note: str) -> dict:
+    """Store a lasting fact about the user (not a profile field). Shown in /memory."""
+    note = " ".join((note or "").split())
+    if not note:
+        return {"error": "Nothing to remember"}
+    if len(note) > MAX_MEMORY_CHARS:
+        return {"error": f"Too long for a memory note ({len(note)} characters, max {MAX_MEMORY_CHARS}); shorten it"}
+    existing = await db.get_memories(user_id)
+    if len(existing) >= MAX_MEMORIES:
+        return {"error": f"Memory is full ({MAX_MEMORIES} notes). Delete old ones with /memory first."}
+    memory_id = await db.add_memory(user_id, note)
+    if memory_id is None:
+        return {"ok": True, "note": note, "already_known": True}
+    return {"ok": True, "memory_id": memory_id, "note": note, "total_notes": len(existing) + 1}
+
+
+async def forget(user_id: str, memory_id: int) -> dict:
+    """Delete one memory note by its ID (the IDs are in the system prompt and in /memory)."""
+    if await db.delete_memory(user_id, int(memory_id)):
+        return {"ok": True, "forgotten_memory_id": int(memory_id)}
+    return {"error": f"No memory note with ID {memory_id}",
+            "notes": [{"memory_id": m["id"], "note": m["text"]} for m in await db.get_memories(user_id)]}
+
+
 TOOLS = {
     "search_opportunities": search_opportunities,
     "get_saved": get_saved,
@@ -182,6 +325,12 @@ TOOLS = {
     "get_opportunity_details": get_opportunity_details,
     "save_opportunity": save_opportunity,
     "dismiss_opportunity": dismiss_opportunity,
+    "mark_applied": mark_applied,
     "update_profile": update_profile,
     "general_question": general_question,
+    "set_reminder": set_reminder,
+    "list_reminders": list_reminders,
+    "cancel_reminder": cancel_reminder,
+    "remember": remember,
+    "forget": forget,
 }

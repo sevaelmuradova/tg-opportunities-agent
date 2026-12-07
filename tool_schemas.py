@@ -26,9 +26,10 @@ FUNCTION_DECLARATIONS = [
             "properties": {
                 "query": {
                     "type": "STRING",
-                    "description": "1-3 short English keywords for the topic, e.g. 'ML', 'NLP research', "
-                    "'startup'. Empty string to list the best matches regardless of topic. Don't repeat "
-                    "the type here.",
+                    "description": "The topic in a few English words; search is by meaning (finds posts in "
+                    "any language that say it differently), e.g. 'machine learning research', 'startup "
+                    "accelerator', 'essay competition'. Empty string to list the best matches regardless "
+                    "of topic. Don't repeat the type here.",
                 },
                 "type": {
                     "type": "STRING",
@@ -72,7 +73,9 @@ FUNCTION_DECLARATIONS = [
     },
     {
         "name": "get_opportunity_details",
-        "description": "Full details of one opportunity: requirements, benefits, fee, link, deadline.",
+        "description": "Full details of one opportunity: requirements, benefits, fee, link, deadline, AND how it "
+        "was judged for the user (fit, eligibility, whether they were notified and why). Use it for 'tell me about "
+        "#53' and for 'why didn't I get #53?' / 'why wasn't I notified about X?' / 'can I apply to #53?'.",
         "parameters": {
             "type": "OBJECT",
             "properties": {"opportunity_id": OPPORTUNITY_ID},
@@ -96,6 +99,85 @@ FUNCTION_DECLARATIONS = [
             "type": "OBJECT",
             "properties": {"opportunity_id": OPPORTUNITY_ID},
             "required": ["opportunity_id"],
+        },
+    },
+    {
+        "name": "mark_applied",
+        "description": "The user says they applied to / submitted an opportunity. It leaves the saved list "
+        "and gets no more deadline alerts.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"opportunity_id": OPPORTUNITY_ID},
+            "required": ["opportunity_id"],
+        },
+    },
+    {
+        "name": "set_reminder",
+        "description": "Schedule a one-time reminder message on a given day: 'remind me about #26 on Friday', "
+        "'remind me in 3 days to email the professor'. (Saved opportunities ALREADY get automatic deadline "
+        "alerts 7, 3, 1 and 0 days before; use this only when the user asks for a reminder.)",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "date": {
+                    "type": "STRING",
+                    "description": "The day to send it, YYYY-MM-DD, computed from today's date in the system "
+                    "prompt ('Friday' = the next Friday after today, 'tomorrow', 'in 3 days', '2 days before "
+                    "the deadline'). Day only; it arrives in the morning.",
+                },
+                "opportunity_id": {**OPPORTUNITY_ID, "nullable": True,
+                                   "description": "The opportunity it's about, if any ('it' = the #ID just discussed)."},
+                "note": {
+                    "type": "STRING",
+                    "nullable": True,
+                    "description": "What to remind about, short, in the user's language, e.g. 'submit the "
+                    "essay'. Null if it's just about the opportunity.",
+                },
+            },
+            "required": ["date"],
+        },
+    },
+    {
+        "name": "list_reminders",
+        "description": "Show the user's scheduled (not yet sent) reminders.",
+    },
+    {
+        "name": "cancel_reminder",
+        "description": "Cancel a scheduled reminder by its reminder ID (call list_reminders first if the ID "
+        "isn't known from this conversation).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"reminder_id": {"type": "INTEGER", "description": "The reminder's ID."}},
+            "required": ["reminder_id"],
+        },
+    },
+    {
+        "name": "remember",
+        "description": "Store a lasting fact about the user that ISN'T a profile field (profile fields go "
+        "to update_profile): plans, constraints, preferences, history. E.g. 'I already applied to Livops', "
+        "'I can't travel before June', 'I prefer online programs', 'remember that I want to study in "
+        "Korea'. It is used for future answers and for scoring new posts.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "note": {
+                    "type": "STRING",
+                    "description": "One short third-person sentence in English, self-contained, e.g. "
+                    "'Already applied to Livops (#26)', 'Can't travel abroad before June 2027'. Resolve "
+                    "relative dates to absolute ones.",
+                },
+            },
+            "required": ["note"],
+        },
+    },
+    {
+        "name": "forget",
+        "description": "Delete a stored memory note about the user ('forget that ...'). The notes and their "
+        "IDs are listed in the system prompt.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"memory_id": {"type": "INTEGER", "description": "The note's ID."}},
+            "required": ["memory_id"],
         },
     },
     {

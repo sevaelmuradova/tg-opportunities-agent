@@ -1,7 +1,9 @@
 """End-to-end pipeline: post text -> extract -> store opportunity -> match -> store match."""
-from db import get_user_profile, store_match_result, store_opportunity
+from db import get_feedback_examples, get_memories, get_user_profile, store_match_result, store_opportunity
 from extract import extract_opportunity
 from matcher import match_opportunity
+
+MEMORY_NOTES = 30  # newest notes used for scoring (same as the agent)
 
 
 async def process_post(text: str, source_channel: str | None, user_id: str) -> dict:
@@ -14,7 +16,10 @@ async def process_post(text: str, source_channel: str | None, user_id: str) -> d
     opportunity = opportunity.model_copy(update={"source_channel": source_channel})
     opportunity_id = await store_opportunity(opportunity, text, source_channel)
 
-    match = await match_opportunity(opportunity, profile)
+    # Learning level 1: the user's recent saves/dismissals as examples (never this post itself).
+    feedback = await get_feedback_examples(user_id, exclude_opportunity_id=opportunity_id)
+    notes = [m["text"] for m in await get_memories(user_id, MEMORY_NOTES)]  # long-term memory
+    match = await match_opportunity(opportunity, profile, feedback, notes, raw_text=text, opportunity_id=opportunity_id)
     match_result_id = await store_match_result(opportunity_id, match, user_id)
 
     return {

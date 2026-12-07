@@ -8,8 +8,9 @@ from functools import partial
 
 import config  # noqa: F401  -- loads .env into os.environ
 import db
-from bot import build_application, send_notification
+from bot import build_application, send_notification, set_commands
 from monitor import ChannelMonitor
+from reminders import run_forever as run_reminders
 
 REQUIRED = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_API_ID", "TELEGRAM_API_HASH", "GEMINI_API_KEY")
 
@@ -47,11 +48,14 @@ async def main() -> None:
     await monitor.start()  # first run: asks for the Telegram login code in this terminal
     async with app:
         await app.start()
+        await set_commands(app.bot)  # the "/" menu with descriptions
         await app.updater.start_polling()
-        logging.info("Bot and monitor running. Ctrl+C to stop.")
+        reminder_task = asyncio.create_task(run_reminders(app.bot))  # deadline alerts + "remind me on..."
+        logging.info("Bot, monitor and reminders running. Ctrl+C to stop.")
         try:
             await monitor.client.run_until_disconnected()
         finally:
+            reminder_task.cancel()
             await app.updater.stop()
             await app.stop()
 
