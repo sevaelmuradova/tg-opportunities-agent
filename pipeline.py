@@ -1,8 +1,13 @@
 """End-to-end pipeline: post text -> extract -> store opportunity -> match -> store match."""
-from db import (earlier_versions, get_feedback_examples, get_memories, get_user_profile, latest_action, record_action,
-                store_match_result, store_opportunity)
+import logging
+
+from db import (earlier_versions, get_feedback_examples, get_memories, get_opportunity_by_raw_text, get_user_profile,
+                latest_action, record_action, store_match_result, store_opportunity)
 from extract import extract_opportunity
 from matcher import match_opportunity
+from models import OpportunityData
+
+logger = logging.getLogger(__name__)
 
 MEMORY_NOTES = 30  # newest notes used for scoring (same as the agent)
 
@@ -20,15 +25,26 @@ async def carry_over_save(opportunity_id: int, opportunity, user_id: str) -> int
     return None
 
 
+async def extract_or_reuse(text: str, source_channel: str | None, post_date=None) -> tuple[int, OpportunityData]:
+    """Layer 1 once per post: if this exact text was already extracted (another subscriber of the same
+    channel, a re-scan, the same post in another channel), reuse the stored result instead of a new
+    Gemini call. Extraction doesn't depend on the user, so every subscriber gets the same data."""
+    if (row := await get_opportunity_by_raw_text(text)) is not None:
+        logger.debug("Reusing extraction of #%s", row["id"])
+        return row["id"], OpportunityData.model_validate({k: row[k] for k in OpportunityData.model_fields if k in row})
+    opportunity = await extract_opportunity(text, post_date)  # post_date: year-less dates resolve from it
+    opportunity = opportunity.model_copy(update={"source_channel": source_channel})
+    return await store_opportunity(opportunity, text, source_channel), opportunity
+
+
 async def process_post(text: str, source_channel: str | None, user_id: str, post_date=None) -> dict:
-    """Run one post through Layers 1-3. Requires init_db() and a stored profile for user_id."""
+    """Run one post through Layers 1-3 for one user. Requires init_db() and a stored profile for user_id.
+    Extraction happens once per post (extract_or_reuse); matching is per user."""
     profile = await get_user_profile(user_id)
     if profile is None:
         raise LookupError(f"No profile stored for user '{user_id}'; call store_user_profile() first")
 
-    opportunity = await extract_opportunity(text, post_date)  # post_date: year-less dates resolve from it
-    opportunity = opportunity.model_copy(update={"source_channel": source_channel})
-    opportunity_id = await store_opportunity(opportunity, text, source_channel)
+    opportunity_id, opportunity = await extract_or_reuse(text, source_channel, post_date)
 
     # Learning level 1: the user's recent saves/dismissals as examples (never this post itself).
     feedback = await get_feedback_examples(user_id, exclude_opportunity_id=opportunity_id)

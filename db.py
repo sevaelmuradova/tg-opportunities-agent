@@ -164,6 +164,14 @@ CREATE TABLE IF NOT EXISTS user_memories (
 );
 CREATE INDEX IF NOT EXISTS user_memories_user ON user_memories (user_id, id);
 
+-- Newest post processed per channel (live or scan), so startup can catch up on posts published while
+-- the bot was off (monitor.catch_up).
+CREATE TABLE IF NOT EXISTS channel_progress (
+    channel_username TEXT PRIMARY KEY COLLATE NOCASE,
+    last_message_id  INTEGER,
+    updated_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS monitored_channels (
     id               INTEGER PRIMARY KEY,
     user_id          TEXT,
@@ -840,3 +848,34 @@ async def latest_action(opportunity_id: int, user_id: str) -> str | None:
         ) as cur:
             row = await cur.fetchone()
     return row["action"] if row else None
+
+
+async def get_opportunity_by_raw_text(raw_text: str) -> dict | None:
+    """The stored opportunity for this exact post text (any channel, any user), or None."""
+    async with _connect() as db:
+        async with db.execute("SELECT * FROM opportunities WHERE raw_text = ? ORDER BY id LIMIT 1", (raw_text,)) as cur:
+            row = await cur.fetchone()
+    return _row_to_dict(row) if row else None
+
+
+async def get_last_seen(channel_username: str) -> int | None:
+    """Id of the newest post processed in this channel, or None if never tracked."""
+    async with _connect() as db:
+        async with db.execute("SELECT last_message_id FROM channel_progress WHERE channel_username = ?",
+                              (channel_username,)) as cur:
+            row = await cur.fetchone()
+    return row["last_message_id"] if row else None
+
+
+async def mark_seen(channel_username: str, message_id: int) -> None:
+    """Record a processed post; keeps the highest id (processing order doesn't matter)."""
+    async with _connect() as db:
+        await db.execute(
+            """
+            INSERT INTO channel_progress (channel_username, last_message_id) VALUES (?, ?)
+            ON CONFLICT (channel_username) DO UPDATE SET
+                last_message_id = MAX(last_message_id, excluded.last_message_id), updated_at = CURRENT_TIMESTAMP
+            """,
+            (channel_username, message_id),
+        )
+        await db.commit()

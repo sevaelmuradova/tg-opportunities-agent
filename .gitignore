@@ -25,3 +25,6 @@ docs/ROADMAP.md
 # eval set: personal labels and results
 eval_labels.json
 eval_results/
+
+# Claude Code personal settings (permission rules)
+.claude/settings.local.json

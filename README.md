@@ -78,7 +78,8 @@ Open your bot in Telegram:
    can take a few minutes.
 
 ### 6. It's monitoring
-Keep `main.py` running. Every new text post in your channels goes through extraction and scoring.
+Keep `main.py` running. If you stop it, nothing is lost: on the next start it first processes the posts
+published while it was off (per channel, up to 200 posts / 30 days). Every new text post in your channels goes through extraction and scoring.
 When a post scores at least `NOTIFICATION_THRESHOLD` (default 60), you get the original post
 (with a **View in channel** button), then a short line with its number, title and deadline, and **Save / Dismiss / Details**
 buttons. Only when your eligibility is unclear does it add why, with a link to check the rules.

@@ -948,6 +948,89 @@ async def test_multi_tool_agent() -> None:
     check("chat history records all tools", (await db.get_recent_chat(uid))[-1]["tool"] == "update_profile,remember,remember")
 
 
+async def test_extract_once() -> None:
+    import pipeline
+    print("\n===== 13. Phase 3: extract once per post, shared by all subscribers =====")
+    users = ("818181", "828282")
+    for uid in users:
+        await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                    fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+        await db.add_channel(uid, "@SharedChan")
+    extracted = OpportunityData(title="Shared ML Camp", type="program", deadline_raw=None, eligibility_requirements=None,
+                                eligible_countries=[], education_level=[], eligible_fields=["ML"], benefits=[],
+                                funding_details=None, country="online", apply_url=None, application_fee=None,
+                                summary="An ML camp.", is_opportunity=True, original_language="en")
+    extract = AsyncMock(return_value=extracted)
+    scored = MatchResult(opportunity_title="Shared ML Camp", passed_hard_filters=True, relevance_score=80,
+                         match_explanation="x", action="highly_relevant", fit_score=80, eligibility="eligible")
+    match = AsyncMock(return_value=scored)
+    mon = monitor.ChannelMonitor(1, "0" * 32, None, notify=AsyncMock(), threshold=60, session=StringSession())
+    post = "Shared ML Camp: a free online ML camp for everyone. Apply now!"
+    with patch("pipeline.extract_opportunity", extract), patch("pipeline.match_opportunity", match):
+        await mon.handle_post("@sharedchan", 501, post, [], None)
+        await mon.handle_post("@sharedchan", 501, post, [], None)  # the same post again (edit, re-scan)
+    check("2 subscribers, the post seen twice -> extracted ONCE", extract.await_count == 1)
+    check("...but scored for each subscriber", match.await_count >= 2)
+    ids = {r["opportunity_id"] for r in [await pipeline.process_post(post, "@sharedchan", u) for u in users]}
+    check("every subscriber gets the same stored opportunity", len(ids) == 1 and extract.await_count == 1)
+    check("both were notified", {c.args[0] for c in mon.notify.await_args_list} == set(users))
+    reused = await pipeline.extract_or_reuse(post, "@other")
+    check("reused data equals the extraction (title, fields, summary)",
+          (reused[1].title, reused[1].eligible_fields, reused[1].summary) == ("Shared ML Camp", ["ML"], "An ML camp."))
+    for uid in users:
+        await db.remove_channel(uid, "@SharedChan")
+
+
+async def test_catch_up() -> None:
+    print("\n===== 14. Catch-up: posts published while the bot was off =====")
+    uid = "838383"
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+    now = datetime.now(timezone.utc)
+
+    def msg(mid, hours_ago, text="Post"):
+        return SimpleNamespace(id=mid, date=now - timedelta(hours=hours_ago), message=text and f"{text} {mid}",
+                               entities=[], reply_markup=None)
+
+    class CatchClient:
+        def __init__(self, posts):
+            self.posts = posts  # newest first, like Telegram
+
+        async def iter_messages(self, channel, min_id=0, limit=None, **kw):
+            for m in [p for p in self.posts[channel] if p.id > min_id][:limit]:
+                yield m
+
+    posts = {"@KnownChan": [msg(105, 1), msg(104, 3, text=""), msg(103, 5), msg(102, 30), msg(100, 80)],
+             "@NewChan": [msg(12, 10), msg(11, 40), msg(10, 70)]}
+    for channel in posts:
+        await db.add_channel(uid, channel)
+    await db.mark_seen("@KnownChan", 102)  # the bot processed up to #102 before it was stopped
+    mon = monitor.ChannelMonitor(1, "0" * 32, None, notify=AsyncMock(), threshold=60, session=StringSession())
+    mon.client = CatchClient(posts)
+    seen = []
+
+    async def fake_pipeline(text, channel, user_id, post_date=None):
+        seen.append((channel, text, post_date))
+        return {"opportunity_id": 1, "match_result_id": None,
+                "match": {"relevance_score": 10, "eligibility": "eligible", "fit_score": 10}, "opportunity": {}}
+
+    with patch("monitor.process_post", AsyncMock(side_effect=fake_pipeline)), patch("monitor.BACKFILL_DELAY", 0):
+        done = await mon.catch_up()
+        known = [t for c, t, _ in seen if c == "@KnownChan"]
+        check("known channel: only posts after the last processed one, oldest first, media-only skipped",
+              known == ["Post 103", "Post 105"])
+        check("new channel (no record): only the last 2 days", [t for c, t, _ in seen if c == "@NewChan"] == ["Post 11", "Post 12"])
+        check("catch-up posts keep their own date (year-less dates)",
+              all(d is not None and d <= date.today() for _, _, d in seen))
+        check("progress saved", await db.get_last_seen("@KnownChan") == 105 and await db.get_last_seen("@newchan") == 12)
+        seen.clear()
+        again = await mon.catch_up()
+    check("second startup with nothing new -> nothing reprocessed", seen == [] and set(again.values()) == {0})
+    check("summary per channel", done == {"@KnownChan": 2, "@NewChan": 2})
+    for channel in posts:
+        await db.remove_channel(uid, channel)
+
+
 class FakeClient:
     """Stands in for TelegramClient: iter_messages yields the given posts newest first, like Telethon."""
     def __init__(self, posts):
@@ -1109,6 +1192,8 @@ async def main() -> None:
     await test_eligibility()
     await test_extensions()
     await test_multi_tool_agent()
+    await test_extract_once()
+    await test_catch_up()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

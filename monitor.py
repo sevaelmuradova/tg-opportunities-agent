@@ -26,7 +26,10 @@ from pipeline import process_post
 logger = logging.getLogger(__name__)
 
 BACKFILL_LIMIT = 200  # max posts fetched per backfill
-BACKFILL_DELAY = 0.5  # seconds between pipeline calls, to go easy on Gemini's free tier
+BACKFILL_DELAY = 0.5
+BACKFILL_DAYS = 30
+CATCHUP_LIMIT = 200      # per channel per startup (newest first)
+CATCHUP_FIRST_DAYS = 2   # channels with no record yet (tracked from now on)  # seconds between pipeline calls, to go easy on Gemini's free tier
 
 # notify(user_id, post_text, post_entities, channel_username, message_id, pipeline_result)
 Notifier = Callable[[str, str, list[MessageEntity], str, int, dict], Awaitable[None]]
@@ -166,6 +169,8 @@ async def _backfill(client, channel: str, user_id: str, bot, days: int, threshol
             continue
         matches.append((message, result))
 
+    if posts:
+        await db.mark_seen(channel, max(m.id for m in posts))
     for message, result in matches:
         try:
             await send_notification(bot, user_id, message.message, to_bot_entities(message.entities),
@@ -206,6 +211,37 @@ class ChannelMonitor:
             logger.warning("Could not join %s: %s", channel_username, exc)
             return False
 
+    async def catch_up(self) -> dict[str, int]:
+        """Process posts published while the bot was off: for every monitored channel, everything newer
+        than the last processed post (channel_progress), oldest first, for all subscribers, exactly like
+        live posts (same filters, dedup, notifications). Channels never tracked look back
+        CATCHUP_FIRST_DAYS. Runs as a background task at startup. Returns posts processed per channel."""
+        now = datetime.now(timezone.utc)
+        done = {}
+        for channel in await db.get_all_monitored_channels():
+            last = await db.get_last_seen(channel)
+            cutoff = now - timedelta(days=CATCHUP_FIRST_DAYS if last is None else BACKFILL_DAYS)
+            posts = []
+            try:
+                async for message in self.client.iter_messages(channel, min_id=last or 0, limit=CATCHUP_LIMIT):
+                    if message.date < cutoff:
+                        break
+                    if message.message:
+                        posts.append(message)
+            except Exception as exc:  # channel gone, flood wait...: skip it, catch up the others
+                logger.warning("Catch-up: couldn't read %s: %s", channel, exc)
+                continue
+            for i, message in enumerate(reversed(posts)):  # oldest first
+                if i:
+                    await asyncio.sleep(BACKFILL_DELAY)
+                await self.handle_post(channel, message.id, message.message, message.entities, message.reply_markup,
+                                       post_date=message.date.date(), source="backfill")
+            done[channel] = len(posts)
+            if posts:
+                logger.info("Catch-up %s: %s published while the bot was off", channel,
+                            _count(len(posts), "post", "posts"))
+        return done
+
     async def backfill(self, channel_username: str, user_id: str, bot, days: int = 30) -> dict:
         """Scan the channel's recent posts for one user (called when they add the channel)."""
         return await backfill_channel(self.client, channel_username, user_id, bot, days, self.threshold)
@@ -218,18 +254,21 @@ class ChannelMonitor:
             return
         await self.handle_post(f"@{username}", message.id, message.message, message.entities, message.reply_markup)
 
-    async def handle_post(self, channel: str, message_id: int, text: str, entities=None, reply_markup=None) -> int:
-        """Process one post for every subscriber. Returns how many notifications were sent."""
+    async def handle_post(self, channel: str, message_id: int, text: str, entities=None, reply_markup=None,
+                          post_date=None, source: str = "live") -> int:
+        """Process one post for every subscriber. Returns how many notifications were sent.
+        post_date/source are set by catch_up (an older post); live posts use today / "live"."""
         subscribers = await db.get_channel_subscribers(channel)
         if not subscribers:
             return 0
+        await db.mark_seen(channel, message_id)  # even if processing fails below: no endless retries
         llm_text = expand_links(text, entities, reply_markup)
         bot_entities = to_bot_entities(entities)
 
         sent = 0
         for user_id in subscribers:
             try:
-                result = await process_post(llm_text, channel, user_id)
+                result = await process_post(llm_text, channel, user_id, post_date=post_date)
             except LookupError:  # this user never finished /start (no profile yet)
                 logger.info("Skipping %s for user %s: no profile", channel, user_id)
                 continue
@@ -242,7 +281,7 @@ class ChannelMonitor:
             if not (should_notify(result["match"], self.threshold) or result.get("extends_saved")):
                 continue
             if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
-                                               "live", channel, message_id):
+                                               source, channel, message_id):
                 continue  # already notified (same post, a repost in another channel, or a backfill)
             try:
                 await self.notify(user_id, text, bot_entities, channel, message_id, result)
