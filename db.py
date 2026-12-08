@@ -819,3 +819,24 @@ async def get_latest_match(opportunity_id: int, user_id: str) -> dict | None:
         ) as cur:
             row = await cur.fetchone()
     return _row_to_dict(row) if row else None
+
+
+async def earlier_versions(opportunity_id: int, title: str) -> list[int]:
+    """Other stored opportunities with the same title (case-insensitive): earlier posts about the same
+    thing, e.g. before a deadline extension. Newest first."""
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT id FROM opportunities WHERE lower(trim(title)) = lower(trim(?)) AND id != ? ORDER BY id DESC",
+            (title, opportunity_id),
+        ) as cur:
+            return [row["id"] for row in await cur.fetchall()]
+
+
+async def latest_action(opportunity_id: int, user_id: str) -> str | None:
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT action FROM user_actions WHERE opportunity_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
+            (opportunity_id, user_id),
+        ) as cur:
+            row = await cur.fetchone()
+    return row["action"] if row else None

@@ -80,8 +80,8 @@ Open your bot in Telegram:
 ### 6. It's monitoring
 Keep `main.py` running. Every new text post in your channels goes through extraction and scoring.
 When a post scores at least `NOTIFICATION_THRESHOLD` (default 60), you get the original post
-(with a **View in channel** button), then its score, an explanation, and **Save / Dismiss /
-Details** buttons.
+(with a **View in channel** button), then a short line with its number, title and deadline, and **Save / Dismiss / Details**
+buttons. Only when your eligibility is unclear does it add why, with a link to check the rules.
 
 ## Commands
 Type `/` in the chat to see this list with descriptions (in English, Uzbek or Russian, following your
@@ -103,7 +103,7 @@ you can't apply to is never notified, however well it fits.
 - If a post fits but the post alone doesn't settle eligibility (e.g. "for high-school students" when
   you're on a gap year), the bot reads the **official page**: the post's link, or for aggregator
   sites like edugrants.uz the organiser's link on that page. It only trusts a verdict with an exact
-  quote from a page it actually read; the notification shows that quote and link.
+  quote from a page it actually read (ask "why did I get / not get #N?" to see it).
 - If the page doesn't say either, you're still notified whenever the post fits (fit ≥ 50, even
   below `NOTIFICATION_THRESHOLD`), marked "⚠️ Eligibility unclear" with a link to check the rules
   or email the organisers.
@@ -138,7 +138,8 @@ you can't apply to is never notified, however well it fits.
 ```
 Labels: **y** my field and I can apply · **n** not my field · **e** my field but I'm not eligible ·
 **u** my field, eligibility unclear (I'd email) · **x** not an opportunity. The report checks fit and
-eligibility separately, so a miss shows whether the bot judged the topic or your eligibility wrong.
+eligibility separately, so a miss shows whether the bot judged the topic or your eligibility wrong,
+and (with posts from 2+ channels) breaks the results down per channel to show where it's weak.
 Labels and results stay on your machine (gitignored). Run `eval_run.py` before and after changing a
 prompt to see whether it actually got better.
 

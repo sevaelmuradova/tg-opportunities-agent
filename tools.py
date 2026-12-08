@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 _date = date  # set_reminder has a parameter named `date`, which hides the class inside it
 
 LIST_PROFILE_FIELDS = {"fields_of_interest", "skills", "languages"}
+# Pseudo-field of update_profile: store a long-term memory note in the same call as profile edits. The
+# model reliably batches several `changes` into one call, but often skips a second, parallel tool call.
+MEMORY_NOTE = "memory_note"
 # Backfills currently running, as (user_id, channel lowercased); maintained by monitor.backfill_channel.
 # In memory on purpose: a restart stops every scan anyway.
 ACTIVE_SCANS: set[tuple[str, str]] = set()
@@ -178,6 +181,11 @@ def _apply_change(data: dict, field: str, value: str, mode: str) -> tuple[str | 
             data[field] = [*current, *new]
     elif mode == "remove":
         return f"'{field}' isn't a list; send the new value instead", None
+    elif field == "goals" and mode == "add" and data.get(field):
+        # "add to my goals: X" extends the text; mode 'set' replaces it
+        if value.lower() in data[field].lower():
+            return None, "already in your goals, nothing added"
+        data[field] = f"{data[field].rstrip(' .;')}; {value}"
     elif field == "max_application_fee" and value.lower() in NONE_WORDS:
         data[field] = None
     else:
@@ -205,6 +213,10 @@ async def update_profile(user_id: str, changes: list[dict] | None = None, field:
     for change in changes:
         f, m = change.get("field"), change.get("mode") or "add"
         v = str(change.get("value") or "").strip()
+        if f == MEMORY_NOTE:  # a lasting preference sent along with profile edits ("...and remember Y")
+            saved = await remember(user_id, v)
+            results.append({"field": f, "ok": "error" not in saved, **saved})
+            continue
         before = data.get(f)
         error, note = _apply_change(data, f, v, m)
         if error is None:

@@ -83,6 +83,15 @@ def looks_uzbek(text: str) -> bool:
 ENGLISH = ("reply is in English", lambda t: not looks_uzbek(t.response))
 
 
+def notes_saved(turn) -> int:
+    """Memory notes stored this turn: separate remember calls or memory_note entries in update_profile."""
+    count = sum(c["tool"] == "remember" and bool(c["result"].get("ok")) for c in turn.calls)
+    for c in turn.calls:
+        if c["tool"] == "update_profile":
+            count += sum(ch.get("field") == "memory_note" and bool(ch.get("ok")) for ch in c["result"].get("changes", []))
+    return count
+
+
 # (message, checks on the AgentTurn) - run in order; later steps depend on earlier ones (save -> deadlines)
 CASES = [
     ("show me ML internships", [
@@ -186,6 +195,27 @@ CASES = [
         ("no scores / threshold in the reason", lambda t: "threshold" not in t.response.lower()
          and not re.search(r"\d+\s*/\s*100", t.response)),
     ]),
+    ("please start following the Invaluable_Hub channel for me", [  # no '@': reaches the agent
+        ENGLISH,
+        ("not stored as a memory note", lambda t: t.tool != "remember"),
+        ("reply says how to add it (send @username or /channels)",
+         lambda t: "@" in t.response or "/channels" in t.response),
+    ]),
+    ("add to my goals: fully funded international programs, exchanges, summits and travel opportunities. remember "
+     "I'm not interested in online certificate courses and I'm not interested in school-team competitions as im not eligible", [
+        ENGLISH,
+        ("goals edit AND both notes done in this one message",
+         lambda t: notes_saved(t) >= 2 and any(c["tool"] == "update_profile" for c in t.calls)),
+        ("goals extended, old goal kept", lambda t: (g := next(c for c in t.calls if c["tool"] == "update_profile")
+                                                     ["result"].get("profile_now", {}).get("goals", "")).lower().count("fully funded")
+         and MY_PROFILE.goals[:30].lower() in g.lower()),
+        ("reply doesn't say a part was NOT done", lambda t: "not done" not in t.response.lower()),
+    ]),
+    ("find ML internships and save the best one", [  # dependent steps: search only, then ask
+        ENGLISH,
+        ("searched, did NOT save blindly", lambda t: "search_opportunities" in {c["tool"] for c in t.calls}
+         and "save_opportunity" not in {c["tool"] for c in t.calls}),
+    ]),
     ("what's good for gap year students?", [
         ENGLISH,
         ("tool = general_question", lambda t: t.tool == "general_question"),
@@ -233,10 +263,11 @@ async def main() -> None:
             total += 1
             print(f"  {'PASS' if ok else 'FAIL'}  {description}")
 
-    ok = await db.get_memories(USER) == []
+    notes = [m["text"].lower() for m in await db.get_memories(USER)]
+    ok = not any("online programs" in n for n in notes) and any("certificate" in n for n in notes)
     passed += ok
     total += 1
-    print(f"\n  {'PASS' if ok else 'FAIL'}  memory empty again after 'forget'")
+    print(f"\n  {'PASS' if ok else 'FAIL'}  memory: 'online programs' note forgotten, certificate-course note kept: {notes}")
 
     profile = await db.get_user_profile(USER)
     ok = "forensics" in [f.lower() for f in profile.fields_of_interest]

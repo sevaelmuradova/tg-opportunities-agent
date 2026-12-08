@@ -55,12 +55,26 @@ def posts(conn: sqlite3.Connection, user_id: str) -> list[sqlite3.Row]:
                 ORDER BY id DESC LIMIT 1) AS score,
                (SELECT eligibility FROM match_results WHERE opportunity_id = o.id AND user_id = :u
                 ORDER BY id DESC LIMIT 1) AS eligibility,
+               (SELECT filter_failures FROM match_results WHERE opportunity_id = o.id AND user_id = :u
+                ORDER BY id DESC LIMIT 1) AS filter_failures,
                (SELECT action FROM user_actions WHERE opportunity_id = o.id AND user_id = :u
                 ORDER BY id DESC LIMIT 1) AS bot_action
         FROM opportunities o ORDER BY o.id DESC
         """,
         {"u": user_id},
     ).fetchall()
+
+
+def rejected_hint(post) -> str:
+    """Why a post has no score: the fixed rule that rejected it (deadline, fee, country, enrollment)."""
+    failures = json.loads(post["filter_failures"] or "[]")
+    if not failures:
+        return "not scored for you yet"
+    readable = [f"{code.replace('_', ' ')}:{detail}" for code, _, detail in (f.partition(":") for f in failures)]
+    hint = "rejected by a rule: " + "; ".join(readable)
+    if any(f.startswith("deadline_passed") for f in failures):
+        hint += "  -> expired: press s"
+    return hint
 
 
 def main() -> None:
@@ -82,7 +96,7 @@ def main() -> None:
     print(f"{len(labels)} labelled so far, {len(todo)} to go. Aim for 30-50, mixing good and bad posts.\n")
     for i, post in enumerate(todo, 1):
         text = textwrap.shorten(" ".join((post["raw_text"] or "").split()), 700, placeholder=" ...")
-        hints = [f"current score: {post['score'] if post['score'] is not None else 'filtered out'}"]
+        hints = [f"current score: {post['score']}" if post["score"] is not None else rejected_hint(post)]
         if post["eligibility"]:
             hints.append(f"bot thinks: {post['eligibility']}")
         if post["bot_action"]:

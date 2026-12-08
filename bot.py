@@ -35,6 +35,10 @@ EDUCATION_CHOICES = {
     "masters": "masters", "phd": "phd", "working": "working",
 }
 CHANNEL_RE = re.compile(r"^\s*(?:@|(?:https?://)?t\.me/)([A-Za-z][A-Za-z0-9_]{3,31})/?\s*$")
+CHANNEL_MENTION_RE = re.compile(r"(?:^|[\s(])(?:@|(?:https?://)?t\.me/)([A-Za-z][A-Za-z0-9_]{3,31})\b")
+# "add / follow / monitor" in English, Uzbek (Latin + Cyrillic) and Russian
+ADD_WORDS = re.compile(r"\b(add|follow|monitor|track|watch|subscribe)|qo['‘`’]?sh|kuzat|obuna|қўш|кузат|добав|отслеж|подпиш|следи",
+                       re.I)
 MAX_MESSAGE = 4000  # Telegram's limit is 4096 characters
 
 # ---------------------------------------------------------------- helpers
@@ -136,29 +140,22 @@ def format_details(opp: dict) -> str:
     return "\n".join(lines).strip()
 
 
-ELIGIBILITY_LABELS = {"eligible": "✅ Eligible", "not_eligible": "❌ Not eligible", "unclear": "⚠️ Eligibility unclear"}
-
-
 def format_score(result: dict) -> str:
-    """Fit and eligibility shown separately, so a low score says WHY: wrong field, or can't apply."""
+    """The message under a notified post: ID, title and deadline only (owner's choice: no score or
+    explanation). Exception: when eligibility is unclear, say why and where to check, so the user can
+    decide whether to look at the rules or email. The full judgment stays in the DB and in chat
+    ("why did I get #N?", Details)."""
     match, opp = result["match"], result["opportunity"]
-    if match.get("eligibility"):
-        head = f"🎯 Fit {match['fit_score']}/100 · {ELIGIBILITY_LABELS[match['eligibility']]}"
-    else:  # results stored before fit/eligibility existed
-        head = f"🎯 Relevance {match['relevance_score']}/100 · {match['action'].replace('_', ' ')}"
-    lines = [head, f"#{result['opportunity_id']} {opp['title']}"]
+    lines = [f"#{result['opportunity_id']} **{opp['title']}**"]
     if opp.get("deadline_parsed") or opp.get("deadline_raw"):
         lines.append(f"Deadline: {opp.get('deadline_parsed') or opp.get('deadline_raw')}")
-    lines += ["", match["match_explanation"]]
-    if match.get("eligibility"):
-        lines += ["", f"Eligibility: {match.get('education_flag') or match.get('eligibility_reason')}"]
-        if match["eligibility"] == "unclear" and opp.get("apply_url"):
+    if result.get("extends_saved"):
+        lines += ["", f"⏰ New post about #{result['extends_saved']}, which you saved (deadline extended?). "
+                      "Your save moved here, so reminders use this deadline."]
+    if match.get("eligibility") == "unclear" or (not match.get("eligibility") and match.get("education_flag")):
+        lines += ["", f"⚠️ Eligibility unclear: {match.get('education_flag') or match.get('eligibility_reason')}"]
+        if opp.get("apply_url"):
             lines.append(f"Rules / contact: {opp['apply_url']}")
-        if match.get("eligibility_quote"):
-            lines.append(f"“{match['eligibility_quote']}”" + (f" ({match['eligibility_source']})"
-                                                              if match.get("eligibility_source") else ""))
-    elif match.get("education_flag"):
-        lines += ["", f"⚠️ {match['education_flag']}"]
     return "\n".join(lines)
 
 
@@ -358,11 +355,32 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(text, reply_markup=markup)
 
 
+def channel_to_add(text: str) -> str | None:
+    """The channel username if the message asks to add one: just '@X' / a t.me link, or a sentence with
+    exactly one channel and an "add" word ("@X add this channel", "@X ni qo'sh", "добавь @X").
+    Anything else (e.g. "what's relevant from @X?") goes to the agent."""
+    if match := CHANNEL_RE.match(text or ""):
+        return match[1]
+    mentions = set(m.lower() for m in CHANNEL_MENTION_RE.findall(text or ""))
+    if len(mentions) == 1 and ADD_WORDS.search(text):
+        return CHANNEL_MENTION_RE.search(text)[1]
+    return None
+
+
+class _AddChannelFilter(filters.MessageFilter):
+    def filter(self, message) -> bool:
+        return channel_to_add(message.text or "") is not None
+
+
+ADD_CHANNEL = _AddChannelFilter()
+
+
 async def add_channel_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """User sent '@SomeChannel' or a t.me link: validate it's a public channel, then monitor it."""
+    """User sent '@SomeChannel', a t.me link, or asked to add one: validate it's a public channel, then
+    monitor it."""
     if not _allowed(update, context):
         return
-    username = CHANNEL_RE.match(update.message.text)[1]
+    username = channel_to_add(update.message.text)
     try:
         chat = await context.bot.get_chat(f"@{username}")
     except TelegramError:
@@ -660,7 +678,7 @@ def build_application(token: str, allowed_users: set[int] | None = None) -> Appl
     app.add_handler(CommandHandler("reminders", reminders_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(MessageHandler(filters.Regex(CHANNEL_RE) & text_only, add_channel_msg))
+    app.add_handler(MessageHandler(ADD_CHANNEL & text_only, add_channel_msg))
     app.add_handler(MessageHandler(text_only, text_msg))
     app.add_handler(CallbackQueryHandler(button))
     return app

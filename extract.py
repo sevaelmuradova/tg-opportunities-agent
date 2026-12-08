@@ -16,9 +16,16 @@ Rules:
 (yanvar, fevral, mart, aprel, may, iyun, iyul, avgust, sentabr, oktabr, noyabr, dekabr; \
 or Cyrillic) or Russian (января, февраля, марта, ...).
   - Full date: parse it ("January 15, 2027" -> 2027-01-15; "2027-yil 28-fevral" -> 2027-02-28).
-  - Day + month without a year ("5-dekabr"): the next occurrence on or after today's date.
+  - Day + month without a year ("5-dekabr"): the first occurrence on or after the date the post was \
+PUBLISHED (given above), not after today. E.g. published 2026-11-18, "24 ноября" -> 2026-11-24 (even \
+if today is later); published 2026-12-08, "5-dekabr" -> 2027-12-05.
   - Month only ("dekabr", "until March"): the last day of the next occurrence of that month.
   - Rolling, open, no deadline, or not a date: null.
+  - Events (conferences, meetups, talks, webinars, hackathons) with no separate registration/application \
+deadline: use the date the event takes place (its first day) as the deadline; nobody can join after it.
+  - A post that EXTENDS or updates the deadline of one opportunity ("deadline extended to...", \
+"muddati uzaytirildi", "дедлайн продлён"): use the NEW deadline. Such a post is an opportunity \
+(is_opportunity true), not a reminder; keep the opportunity's usual title.
 - title and summary: write in the post's original language (the same one you report as \
 original_language). Do not translate them.
 - eligible_countries: write country/region names in English. Fill it only when the post limits who \
@@ -29,10 +36,17 @@ or reminders. For non-opportunities still fill every field as best you can (type
 upcoming deadlines (e.g. "deadlines ending this week") instead of announcing one opportunity. \
 Reminders are always is_opportunity false.
 - original_language: the dominant language; if heavily mixed, choose the one most of the text is in.
+- "[?]" marks a decorative letter drawn as a custom emoji (e.g. a university logo used as a letter). \
+Infer the missing letter from context and write the word correctly ("[?]IRA" ... "[?]ale talabalari" \
+-> "YIRA", "Yale"). If you can't tell, drop the marker.
 """
 
 
-async def extract_opportunity(text: str) -> OpportunityData:
-    # Today's date is needed to resolve year-less deadlines like "5-dekabr".
-    prompt = f"Today's date: {date.today().isoformat()}\n\n{SYSTEM_PROMPT}"
+async def extract_opportunity(text: str, post_date: date | None = None) -> OpportunityData:
+    """post_date = when the post was published (channel scans read posts up to 30 days old). Year-less
+    dates like "24 ноября" are resolved from it, so an old post about a past event keeps its past date
+    and the deadline filter can reject it. Live posts: today."""
+    published = post_date or date.today()
+    prompt = (f"Today's date: {date.today().isoformat()}\nThe post was published on: {published.isoformat()}\n\n"
+              f"{SYSTEM_PROMPT}")
     return await generate_structured(prompt, text, OpportunityData)

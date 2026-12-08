@@ -51,21 +51,35 @@ _ENTITY_TYPES = {
 }
 
 
+CUSTOM_LETTER = "[?]"  # a custom emoji drawn as a letter; extract.py's prompt explains it
+
+
 def expand_links(text: str, entities: list | None, reply_markup=None) -> str:
-    """Make hidden URLs visible for the LLM: 'Havola' linked to X -> 'Havola (X)'.
+    """Make the post readable for the LLM:
+    - hidden URLs become visible: 'Havola' linked to X -> 'Havola (X)';
+    - custom emoji used as LETTERS (glued to a word, e.g. a Yale-logo "Y" in "YIRA") become
+      CUSTOM_LETTER: their text is only a fallback emoji picked by the sticker's creator ("😳IRA"), and
+      the extraction prompt tells the model to infer the letter from context. Standalone custom emoji
+      ("🔥 Deadline") keep their fallback emoji.
 
     Entity offsets are in UTF-16 code units (an emoji like 🇬🇧 counts as 4), so we work on the
-    surrogate-expanded string. Insert from the end so earlier offsets stay valid. URL buttons under
-    the post (e.g. "Rasmiy website") are appended as "text: url" lines.
+    surrogate-expanded string. Edits are applied from the end so earlier offsets stay valid. URL buttons
+    under the post (e.g. "Rasmiy website") are appended as "text: url" lines.
     """
     s = add_surrogate(text)
-    links = [e for e in entities or [] if isinstance(e, tl.MessageEntityTextUrl)]
-    for e in sorted(links, key=lambda e: e.offset, reverse=True):
+    edits = []  # (start, end, replacement), applied from the end
+    for e in entities or []:
         end = e.offset + e.length
-        visible = del_surrogate(s[e.offset:end]).strip()
-        if e.url.rstrip("/") in visible:  # the URL is already readable
-            continue
-        s = s[:end] + add_surrogate(f" ({e.url})") + s[end:]
+        if isinstance(e, tl.MessageEntityTextUrl):
+            visible = del_surrogate(s[e.offset:end]).strip()
+            if e.url.rstrip("/") not in visible:  # otherwise the URL is already readable
+                edits.append((end, end, add_surrogate(f" ({e.url})")))
+        elif isinstance(e, tl.MessageEntityCustomEmoji):
+            before, after = s[e.offset - 1:e.offset] if e.offset else "", s[end:end + 1]
+            if before.isalpha() or after.isalpha():
+                edits.append((e.offset, end, CUSTOM_LETTER))
+    for start, end, replacement in sorted(edits, key=lambda x: (x[0], x[1]), reverse=True):
+        s = s[:start] + replacement + s[end:]
     expanded = del_surrogate(s)
 
     buttons = []
@@ -138,12 +152,13 @@ async def _backfill(client, channel: str, user_id: str, bot, days: int, threshol
             await asyncio.sleep(BACKFILL_DELAY)
         llm_text = expand_links(message.message, message.entities, message.reply_markup)
         try:
-            result = await process_post(llm_text, channel, user_id)
+            # the post's own date: "24 ноября" in a 3-week-old post means this year's, possibly past, date
+            result = await process_post(llm_text, channel, user_id, post_date=message.date.date())
         except Exception:  # Gemini down, bad output, ... -> skip this post, keep going
             logger.exception("Backfill: pipeline failed for %s/%s (user %s)", channel, message.id, user_id)
             failed += 1
             continue
-        if not should_notify(result["match"], threshold):
+        if not (should_notify(result["match"], threshold) or result.get("extends_saved")):
             continue
         if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
                                            "backfill", channel, message.id):
@@ -224,7 +239,7 @@ class ChannelMonitor:
 
             score = result["match"]["relevance_score"]
             logger.info("%s/%s -> #%s score=%s (user %s)", channel, message_id, result["opportunity_id"], score, user_id)
-            if not should_notify(result["match"], self.threshold):
+            if not (should_notify(result["match"], self.threshold) or result.get("extends_saved")):
                 continue
             if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
                                                "live", channel, message_id):

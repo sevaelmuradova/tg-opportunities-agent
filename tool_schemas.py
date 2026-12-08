@@ -154,7 +154,8 @@ FUNCTION_DECLARATIONS = [
     {
         "name": "remember",
         "description": "Store a lasting fact about the user that ISN'T a profile field (profile fields go "
-        "to update_profile): plans, constraints, preferences, history. E.g. 'I already applied to Livops', "
+        "to update_profile): plans, constraints, preferences, history. Never for requests or commands "
+        "(e.g. 'add this channel' is NOT a fact). One note per call; for two facts, call it twice. E.g. 'I already applied to Livops', "
         "'I can't travel before June', 'I prefer online programs', 'remember that I want to study in "
         "Korea'. It is used for future answers and for scoring new posts.",
         "parameters": {
@@ -194,7 +195,10 @@ FUNCTION_DECLARATIONS = [
                     "items": {
                         "type": "OBJECT",
                         "properties": {
-                            "field": {"type": "STRING", "enum": PROFILE_FIELDS},
+                            "field": {"type": "STRING", "enum": [*PROFILE_FIELDS, "memory_note"],
+                                      "description": "A profile field, or 'memory_note' for a lasting fact or "
+                                      "preference that isn't a profile field ('not interested in online "
+                                      "courses'), one note per change, as a short English sentence."},
                             "value": {
                                 "type": "STRING",
                                 "description": "In English, e.g. 'forensics', 'Kazakhstan', '20'. For list fields, "
@@ -204,8 +208,10 @@ FUNCTION_DECLARATIONS = [
                             "mode": {
                                 "type": "STRING",
                                 "enum": ["add", "remove", "set"],
-                                "description": "List fields only. 'add' (default) appends; 'remove' deletes the "
-                                "given items; 'set' replaces the whole list: use it to correct an existing item.",
+                                "description": "List fields: 'add' (default) appends; 'remove' deletes the given "
+                                "items; 'set' replaces the whole list (use it to correct an existing item). goals: "
+                                "'add' appends to the current goals ('add to my goals'), 'set' replaces them ('my "
+                                "goal is now...'). Other fields are always replaced.",
                             },
                         },
                         "required": ["field", "value"],

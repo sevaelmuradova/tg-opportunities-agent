@@ -1,9 +1,10 @@
 """Layer 4: conversational agent. String in -> string out, exactly 2 Gemini calls per message.
 
-1. Tool selection: message + function declarations -> Gemini picks ONE tool and its arguments
-   (native function calling, forced with mode ANY, so the output is always a valid tool call).
-2. Code runs the tool (tools.py, pure data operations; user_id injected here, never by the model).
-3. Response: message + tool name/args/result -> Gemini writes the reply in the user's language.
+1. Tool selection: message + function declarations -> Gemini picks a tool and its arguments (native
+   function calling, forced with mode ANY, so the output is always a valid tool call). A message asking
+   several independent things gets several calls in that same response (max MAX_TOOLS).
+2. Code runs the tools in order (tools.py, pure data operations; user_id injected here, never by the model).
+3. Response: message + every tool's name/args/result -> Gemini writes the reply in the user's language.
 """
 import inspect
 import json
@@ -32,7 +33,14 @@ Tools:
 {TOOL_LIST}
 
 Rules:
-- Pick ONE tool per message, never more.
+- MULTI-PART MESSAGES: first list (silently) every action the message asks for; an action you don't \
+call is lost. Profile edits and things to remember go in ONE update_profile call: each is one entry \
+of `changes` (lasting preferences as field "memory_note"). Example: "add travel to my goals. remember \
+I hate online courses and I can't do school-only competitions" -> update_profile with changes [goals \
+add "travel", memory_note "Not interested in online courses", memory_note "Can't do school-only \
+competitions"]. Other independent actions: one tool call each, all in this response (max 3).
+- Don't plan steps that need another tool's result ("find ML internships and save the best one"): \
+do the first step only; the user will continue after seeing the results.
 - The user may write in Uzbek (Latin or Cyrillic), Russian or English. Tool arguments are in English.
 - "#3", "3-raqam", "№3", "number 3" all refer to opportunity ID 3.
 - You never need a user_id; it is filled in automatically.
@@ -40,6 +48,9 @@ Rules:
 internships?"). Questions asking for advice about what kinds of opportunities suit someone \
 ("what's good for gap year students?", "should I apply to research programs?") are general_question.
 - If nothing else fits (advice, explanations, greetings), use general_question.
+- Channels can't be added or removed with a tool: for such requests use general_question (the bot adds \
+a channel when the user sends its @username; /channels lists and removes them). NEVER use remember \
+for a request or command; remember is only for facts about the user.
 - Facts the user tells you about themselves: profile fields (education, interests, skills, languages, \
 location, age, fees, goals) -> update_profile; anything else lasting (plans, constraints, preferences, \
 what they applied to) -> remember. "I applied to #26" -> mark_applied. "Forget that ..." / "that's \
@@ -85,6 +96,8 @@ CALLED is that action and the result shows it succeeded. If the tool that ran do
 user asked, say you couldn't do it and ask them to rephrase.
 - If the message asked for several things and the result covers only some, say plainly which part \
 wasn't done and ask the user to send it as a separate message.
+- Channel management (no tool can do it): to add a channel, send its @username or t.me link (e.g. \
+"add @X" works too); /channels lists and removes channels. Never claim a channel was added or removed.
 - Short and scannable: plain text for Telegram, short lines or "-" lists, no tables, no headings.
 - When dates matter, mention the deadline and how many days are left if given.
 - For get_opportunity_details, "your_match" says how it was judged for this user. If they ask why \
@@ -99,11 +112,13 @@ the organisers.
 
 
 class AgentTurn(BaseModel):
-    """Everything that happened for one message (handy for tests and debugging)."""
+    """Everything that happened for one message (handy for tests and debugging). tool/args/result are
+    the first call; `calls` has all of them (several for a multi-part message)."""
     tool: str
     args: dict
     result: dict
     response: str
+    calls: list[dict] = []
 
 
 def _parts(response) -> list[dict]:
@@ -201,11 +216,17 @@ def format_memories(memories: list[dict]) -> str:
     return "\n".join(f"- [{m['id']}] {m['text']}" for m in memories) or "(none)"
 
 
-async def _select_tool(message: str, profile_json: str = "null", history: list[dict] | None = None,
-                       memories: list[dict] | None = None) -> tuple[str, dict]:
-    """LLM call 1: forced function call. The current profile is included so profile edits can
-    target the right field and correct existing items; recent turns resolve "save it"-style references;
-    memory notes (with IDs) let "forget that" find the note."""
+MAX_TOOLS = 3  # independent actions per message ("add X to my goals and remember Y")
+
+
+async def _select_tools(message: str, profile_json: str = "null", history: list[dict] | None = None,
+                        memories: list[dict] | None = None) -> list[tuple[str, dict]]:
+    """LLM call 1: forced function calling. Usually one call; for a message asking several INDEPENDENT
+    things, Gemini returns several function calls in the same response (native parallel calling), up
+    to MAX_TOOLS, run in order. Still one LLM call. Steps that depend on another tool's result are not
+    chained: the reply asks the user to continue. The current profile is included so profile edits
+    target the right field; recent turns resolve "save it"; memory notes (with IDs) let "forget that"
+    find the note."""
     system = (f"Today's date: {_today()}\n\n{SELECTION_PROMPT}\n"
               f"USER'S CURRENT PROFILE (JSON):\n{profile_json}\n\n"
               f"WHAT YOU REMEMBER ABOUT THE USER (memory notes, [ID] text):\n{format_memories(memories or [])}\n")
@@ -216,13 +237,22 @@ async def _select_tool(message: str, profile_json: str = "null", history: list[d
         "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
         "generationConfig": {"temperature": 0},
     }
+    calls, seen = [], set()
     for part in _parts(await post_with_retries(payload)):
         if call := part.get("functionCall"):
-            if call["name"] in TOOLS:
-                return call["name"], call.get("args") or {}
-            logger.warning("Model picked unknown tool %r", call["name"])
-    logger.warning("No valid tool call returned; falling back to general_question")
-    return "general_question", {"question": message}
+            name, args = call["name"], call.get("args") or {}
+            key = (name, json.dumps(args, sort_keys=True))
+            if name not in TOOLS:
+                logger.warning("Model picked unknown tool %r", name)
+            elif key not in seen and len(calls) < MAX_TOOLS:  # same call twice = once
+                seen.add(key)
+                calls.append((name, args))
+    if not calls:
+        logger.warning("No valid tool call returned; falling back to general_question")
+        calls = [("general_question", {"question": message})]
+    if len(calls) > 1 and any(name == "general_question" for name, _ in calls):
+        calls = [c for c in calls if c[0] != "general_question"]  # the reply answers chit-chat anyway
+    return calls
 
 
 async def _execute_tool(user_id: str, name: str, args: dict) -> dict:
@@ -239,22 +269,43 @@ async def _execute_tool(user_id: str, name: str, args: dict) -> dict:
         return {"error": f"Could not run {name}: {exc}"}
 
 
-async def _write_response(message: str, tool: str, args: dict, result: dict,
-                          history: list[dict] | None = None, memories: list[dict] | None = None) -> str:
-    """LLM call 2: plain-text reply in the user's language. Earlier turns go in as a quoted block, not
-    as real chat turns: as turns, an earlier Uzbek exchange pulled English replies into Uzbek."""
+def _calls_block(calls: list[dict]) -> str:
+    """The tools that ran this turn, with arguments and results, for the reply prompt."""
+    blocks = []
+    for n, c in enumerate(calls, 1):
+        label = f"TOOL CALL {n} of {len(calls)}" if len(calls) > 1 else "TOOL CALL"
+        blocks.append(f"{label}: {c['tool']}\nARGUMENTS: {json.dumps(c['args'], ensure_ascii=False)}\n"
+                      f"RESULT:\n{json.dumps(c['result'], ensure_ascii=False, indent=2, default=str)}")
+    return "\n\n".join(blocks)
+
+
+def _done_line(calls: list[dict]) -> str:
+    """Deterministic honesty guard: exactly which tools ran, so the reply never claims anything else."""
+    names = [c["tool"] for c in calls]
+    if all(n in READ_ONLY_TOOLS for n in names):
+        return (f"IMPORTANT: this turn only ran {', '.join(names)}, which READ data. Nothing was saved, changed, "
+                "scheduled, remembered or forgotten. If the message asks for any of that, say clearly that it "
+                "was NOT done and ask the user to rephrase; never claim it was done.\n\n")
+    return (f"IMPORTANT: this turn ran ONLY: {', '.join(names)} (results above). Report each one's outcome. If "
+            "the message also asked for something none of these did (e.g. a step that needs these results, "
+            "like saving the best search result), that part was NOT done: say so plainly and ask the user to "
+            "send it next. Never claim it was done.\n\n")
+
+
+async def _write_response(message: str, calls: list[dict], history: list[dict] | None = None,
+                          memories: list[dict] | None = None) -> str:
+    """LLM call 2: plain-text reply in the user's language, from every tool that ran. Earlier turns go
+    in as a quoted block, not as real chat turns: as turns, an earlier Uzbek exchange pulled English
+    replies into Uzbek."""
     user_text = (
         f"Today's date: {_today()}\n\n"
         f"WHAT YOU REMEMBER ABOUT THE USER:\n{format_memories(memories or [])}\n\n"
         + (f"EARLIER CONVERSATION (context only; its language does not matter):\n{_history_block(history)}\n\n"
            if history else "")
-        + f"TOOL CALLED: {tool}\nARGUMENTS: {json.dumps(args, ensure_ascii=False)}\n"
-        + f"\nTOOL RESULT:\n{json.dumps(result, ensure_ascii=False, indent=2, default=str)}\n\n"
+        + f"{_calls_block(calls)}\n\n"
         # The message goes last, right before the reply, so its language dominates.
-        f"USER MESSAGE:\n{message}\n\n"
-        + (f"IMPORTANT: this turn only ran {tool}, which READS data. Nothing was saved, changed, scheduled, "
-           "remembered or forgotten. If the message asks for any of that, say clearly that it was NOT done "
-           "and ask the user to rephrase; never claim it was done.\n\n" if tool in READ_ONLY_TOOLS else "")
+        + f"USER MESSAGE:\n{message}\n\n"
+        + _done_line(calls)
         + _language_line(message)
         + "Write the reply to this message, in the same language as this message (not the language of "
         "earlier turns)."
@@ -279,14 +330,17 @@ async def run_agent(user_id: str, message: str) -> AgentTurn:
     profile = await db.get_user_profile(user_id)
     history = await db.get_recent_chat(user_id, HISTORY_TURNS, HISTORY_MINUTES)
     memories = await db.get_memories(user_id, MEMORY_NOTES)
-    tool, args = await _select_tool(message, profile.model_dump_json() if profile else "null", history, memories)
-    result = await _execute_tool(user_id, tool, args)
-    if tool in ("remember", "forget"):  # the reply should see the notes as they are now
+    selected = await _select_tools(message, profile.model_dump_json() if profile else "null", history, memories)
+    calls = []
+    for tool, args in selected:  # in order: e.g. a profile edit, then a note
+        calls.append({"tool": tool, "args": args, "result": await _execute_tool(user_id, tool, args)})
+    if any(c["tool"] in ("remember", "forget", "update_profile") for c in calls):  # reply sees notes as they are now
         memories = await db.get_memories(user_id, MEMORY_NOTES)
-    response = await _write_response(message, tool, args, result, history[-RESPONSE_HISTORY_TURNS:], memories)
+    response = await _write_response(message, calls, history[-RESPONSE_HISTORY_TURNS:], memories)
     await db.add_chat_message(user_id, "user", message)
-    await db.add_chat_message(user_id, "assistant", response, tool)
-    return AgentTurn(tool=tool, args=args, result=result, response=response)
+    await db.add_chat_message(user_id, "assistant", response, ",".join(c["tool"] for c in calls))
+    first = calls[0]
+    return AgentTurn(tool=first["tool"], args=first["args"], result=first["result"], response=response, calls=calls)
 
 
 async def handle_message(user_id: str, message: str) -> str:

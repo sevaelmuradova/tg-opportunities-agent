@@ -388,8 +388,8 @@ async def llm_score(opp: OpportunityData, profile: UserProfile, feedback: list[d
 async def match_opportunity(opp: OpportunityData, profile: UserProfile, feedback: list[dict] | None = None,
                             notes: list[str] | None = None, *, raw_text: str | None = None,
                             opportunity_id: int | None = None, web_check: bool = True) -> MatchResult:
-    """Hard filters, then the LLM judges fit and eligibility separately. If it fits (>= FIT_MIN) but
-    isn't clearly eligible from the post, the official page decides (eligibility.check, cached per
+    """Hard filters, then the LLM judges fit and eligibility separately. If it fits (>= FIT_MIN), the
+    official page decides eligibility when it states the rule (eligibility.check, cached per
     opportunity_id; web_check=False skips it). The final score/action come from decide()."""
     failures = hard_filter(opp, profile)
     if failures:
@@ -403,7 +403,10 @@ async def match_opportunity(opp: OpportunityData, profile: UserProfile, feedback
 
     score = await llm_score(opp, profile, feedback, notes)
     (verdict, reason), source, quote = post_verdict(score, profile), None, None
-    if web_check and score.fit_score >= FIT_MIN and verdict != "eligible":
+    # Every post that fits gets its official page read, "eligible" ones too: "nothing in the post excludes
+    # you" isn't verified (eval: CaCTuS said "open to international students"; the page required
+    # enrolment). A page that says nothing never downgrades: eligible stays eligible.
+    if web_check and score.fit_score >= FIT_MIN:
         page = await official_rules.check(opp, profile, raw_text, opportunity_id)
         if page is not None and page.eligibility != "unclear":  # the official page settles it
             verdict, reason, source, quote = page.eligibility, page.reason, page.source_url, page.quote

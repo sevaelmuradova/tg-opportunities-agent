@@ -76,10 +76,33 @@ async def score_post(opp_id: int, label: str, user_id: str, profile, threshold: 
                                     web_check=web_check)
     score = match.relevance_score
     return {"id": opp_id, "title": opp.title, "label": label, "is_opportunity": opp.is_opportunity,
+            "channel": (row["source_channel"] or "(unknown)").lower(),
             "score": score, "notify": should_notify(match.model_dump(), threshold),
             "fit": match.fit_score, "eligibility": match.eligibility, "eligibility_reason": match.eligibility_reason,
             "eligibility_source": match.eligibility_source,
             "filter_failures": match.filter_failures, "explanation": match.match_explanation}
+
+
+def metrics_by_channel(items: list[dict]) -> dict[str, dict]:
+    """compute_metrics per source channel, so a weak area points at where its posts come from."""
+    channels: dict[str, list[dict]] = {}
+    for item in items:
+        channels.setdefault(item.get("channel", "(unknown)"), []).append(item)
+    return {channel: compute_metrics(group) for channel, group in sorted(channels.items())}
+
+
+def _fmt(value) -> str:
+    return "  -  " if value is None else f"{value:.2f}"
+
+
+def report_channels(by_channel: dict[str, dict]) -> None:
+    if len(by_channel) < 2:
+        return
+    print("\nBy channel (- = no posts of that kind):")
+    print(f"  {'channel':24} {'posts':>5} {'precision':>9} {'recall':>6} {'fit acc':>7} {'elig acc':>8} {'wrongly excl':>12}")
+    for channel, m in by_channel.items():
+        print(f"  {channel[:24]:24} {m['posts']:>5} {_fmt(m['precision']):>9} {_fmt(m['recall']):>6} "
+              f"{_fmt(m['fit_accuracy']):>7} {_fmt(m['eligibility_accuracy']):>8} {m['wrongly_excluded_as_ineligible']:>12}")
 
 
 def report(run: dict, previous: dict | None) -> None:
@@ -140,7 +163,8 @@ async def main() -> None:
     scored = [i for i in items if "error" not in i]
     run = {"at": datetime.now().isoformat(timespec="seconds"), "threshold": args.threshold,
            "use_feedback": not args.no_feedback, "reextract": args.reextract,
-           "profile": profile.model_dump(), "metrics": compute_metrics(scored), "items": items}
+           "profile": profile.model_dump(), "metrics": compute_metrics(scored),
+           "by_channel": metrics_by_channel(scored), "items": items}
     RESULTS_DIR.mkdir(exist_ok=True)
     previous_files = sorted(RESULTS_DIR.glob("*.json"))
     previous = json.loads(previous_files[-1].read_text()) if previous_files else None
@@ -151,6 +175,7 @@ async def main() -> None:
         out = out.with_name(f"{datetime.now():%Y%m%d-%H%M%S}-{n}.json")
     out.write_text(json.dumps(run, ensure_ascii=False, indent=2))
     report(run, previous)
+    report_channels(run["by_channel"])
     if failed := len(items) - len(scored):
         print(f"\n{failed} posts failed (see {out.name}); metrics cover the rest.")
     print(f"\nSaved {out.relative_to(Path(__file__).parent)}")

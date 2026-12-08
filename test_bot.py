@@ -205,6 +205,20 @@ async def test_channels() -> None:
     markup = update.message.reply_text.call_args.kwargs["reply_markup"]
     check("/channels lists it with a Remove button", ("✖ Remove @EduGrandsUz", "rmchan:@EduGrandsUz", None) in buttons(markup))
 
+    adds = {"@Invaluable_Hub add this chanel": "Invaluable_Hub", "please add t.me/Invaluable_Hub": "Invaluable_Hub",
+            "@Invaluable_Hub ni qo'shib qo'y": "Invaluable_Hub", "добавь канал @Invaluable_Hub": "Invaluable_Hub",
+            "@Invaluable_Hub": "Invaluable_Hub", "what's relevant from @Invaluable_Hub?": None,
+            "add @ChanA and @ChanB": None, "add Python to my skills": None}
+    check("add requests in a sentence (en/uz/ru) are recognised; searches/other messages are not",
+          all(bot.channel_to_add(text) == want for text, want in adds.items()))
+    ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="Invaluable_Hub")
+    sentence = make_update("@Invaluable_Hub add this chanel")
+    await bot.add_channel_msg(sentence, ctx)
+    await asyncio.gather(*ctx.tasks)
+    check("'@X add this chanel' -> channel added, not a memory note",
+          "@Invaluable_Hub" in await db.get_user_channels(USER) and await db.get_memories(USER) == []
+          and sentence.message.last_reply().startswith("Now monitoring @Invaluable_Hub"))
+
     ctx.bot.get_chat.return_value = SimpleNamespace(type="group", username="somegroup")
     not_channel = make_update("@somegroup")
     await bot.add_channel_msg(not_channel, ctx)
@@ -212,7 +226,8 @@ async def test_channels() -> None:
 
     remove = make_update(callback_data="rmchan:@EduGrandsUz")
     await bot.button(remove, ctx)
-    check("Remove button deletes it", await db.get_user_channels(USER) == [])
+    check("Remove button deletes it", await db.get_user_channels(USER) == ["@Invaluable_Hub"])
+    await db.remove_channel(USER, "@Invaluable_Hub")
     check("channel message refreshed", remove.callback_query.edit_message_text.await_count == 1)
 
 
@@ -304,8 +319,9 @@ async def test_notification(opp_id: int) -> None:
     check("message 1 has 'View in channel' -> t.me link",
           buttons(first.kwargs["reply_markup"]) == [("View in channel", None, "https://t.me/EduGrandsUz/4521")])
     text = second.kwargs["text"]
-    check("message 2 has score, ID and explanation",
-          "88/100" in text and f"#{opp_id}" in text and "Strong fit with your ML &amp; NLP interests." in text)
+    check("message 2: ID + title + deadline only, no score or explanation",
+          f"#{opp_id}" in text and "Global ML Research Internship 2027" in text and "Deadline:" in text
+          and "88" not in text and "Strong fit" not in text)
     check("message 2 buttons: Save / Dismiss / Details",
           [b[0] for b in buttons(second.kwargs["reply_markup"])] == ["Save", "Dismiss", "Details"])
 
@@ -378,6 +394,21 @@ async def test_monitor(opp_id: int) -> None:
           "Havola (https://apply.example.com/reg)\n" in expanded)
     check("visible URLs left alone", expanded.count("https://x.uz") == 1)
     check("URL buttons appended", expanded.endswith("Rasmiy website: https://official.example.com"))
+    # The YIRA post: a Yale-logo custom emoji used as the letter "Y" (its text is a fallback 😳)
+    yira = "😳IRA Global Essay Competition 🇺🇸\n🔥 Imtiyozlari: 😳ale talabalaridan fikr-mulohaza\nHavola"
+    def at(sub, nth=0):
+        idx = -1
+        for _ in range(nth + 1):
+            idx = yira.index(sub, idx + 1)
+        return len(add_surrogate(yira[:idx]))
+    emoji = [tl.MessageEntityCustomEmoji(offset=at("😳"), length=2, document_id=1),          # "Y" of YIRA
+             tl.MessageEntityCustomEmoji(offset=at("🔥"), length=2, document_id=2),          # standalone
+             tl.MessageEntityCustomEmoji(offset=at("😳", 1), length=2, document_id=1),       # "Y" of Yale
+             tl.MessageEntityTextUrl(offset=at("Havola"), length=6, url="https://yira.example.org")]
+    readable = monitor.expand_links(yira, emoji)
+    check("custom emoji used as letters -> [?] marker (YIRA, Yale), with links still expanded",
+          readable == "[?]IRA Global Essay Competition 🇺🇸\n🔥 Imtiyozlari: [?]ale talabalaridan fikr-mulohaza\n"
+                      "Havola (https://yira.example.org)")
     converted = monitor.to_bot_entities(entities)
     check("entities converted for the bot (text_link keeps url)",
           converted[0].type == MessageEntity.TEXT_LINK and converted[0].url == "https://apply.example.com/reg")
@@ -765,15 +796,29 @@ async def test_eligibility() -> None:
     with patch("matcher.llm_score", llm), patch("eligibility.post_with_retries", AsyncMock(side_effect=RuntimeError("quota"))), \
             patch("eligibility.httpx.AsyncClient", FakeHttp):
         down = await matcher.match_opportunity(opp, profile.model_copy(update={"age": 21}), opportunity_id=opp_id)
+    looks_fine = AsyncMock(return_value=matcher.LLMScore(fit_score=80, eligibility="eligible", eligibility_rule="nationality",
+                           eligibility_reason="Open to international students.", match_explanation="Fits."))
+    enrolled = {"eligibility": "not_eligible", "reason": "Only students enrolled at a university.",
+                "quote": "Applicants must be enrolled in a Bachelor's program", "source_url": "https://apply.essayprize.uk/registration"}
+    with patch("matcher.llm_score", looks_fine), patch("eligibility.httpx.AsyncClient", FakeHttp), \
+            patch("eligibility.post_with_retries", gemini_reply(enrolled, ["https://apply.essayprize.uk/registration"])):
+        verified = await matcher.match_opportunity(opp, profile.model_copy(update={"age": 22}), opportunity_id=opp_id)
+    check("'eligible' from the post is verified too: page says enrolled-only -> not eligible, not sent",
+          verified.eligibility == "not_eligible" and verified.relevance_score <= matcher.NOT_ELIGIBLE_CAP)
+    silent = {"eligibility": "unclear", "reason": "The page doesn't say.", "quote": None, "source_url": None}
+    with patch("matcher.llm_score", looks_fine), patch("eligibility.httpx.AsyncClient", FakeHttp), \
+            patch("eligibility.post_with_retries", gemini_reply(silent, ["https://apply.essayprize.uk/registration"])):
+        kept = await matcher.match_opportunity(opp, profile.model_copy(update={"age": 23}), opportunity_id=opp_id)
+    check("page silent -> 'eligible' stays eligible (no needless warnings)",
+          kept.eligibility == "eligible" and kept.action == "highly_relevant")
     check("page check fails -> keeps the post's 'unclear' + email hint", down.action == "apply_but_email_first"
           and matcher.EMAIL_HINT in down.education_flag)
 
     match_id = await db.store_match_result(opp_id, first, USER)
     text = bot.format_score({"opportunity_id": opp_id, "match_result_id": match_id, "opportunity": opp.model_dump(mode="json"),
                              "match": first.model_dump(mode="json")})
-    check("notification shows fit + eligibility separately, with the quote",
-          text.startswith("🎯 Fit 82/100 · ✅ Eligible") and "Gap-year students may apply." in text
-          and "“Gap year students are welcome” (https://apply.essayprize.uk/registration)" in text)
+    check("eligible notification: just ID + title (no fit score, explanation or eligibility text)",
+          text == f"#{opp_id} **Oxford Essay Prize**")
     unclear = first.model_copy(update={"eligibility": "unclear", "eligibility_quote": None, "eligibility_source": None,
                                        "education_flag": f"For high-school students. {matcher.EMAIL_HINT}"})
     text = bot.format_score({"opportunity_id": opp_id, "opportunity": opp.model_dump(mode="json"),
@@ -811,6 +856,14 @@ async def test_eligibility() -> None:
     check("details: hard-filtered -> names the rule",
           "fee_too_high" in (await tools.get_opportunity_details("778", opp_id))["your_match"]["why"])
 
+    import eval_run
+    sample = [{"label": "y", "notify": True, "is_opportunity": True, "fit": 80, "eligibility": "eligible", "channel": "@a"},
+              {"label": "u", "notify": False, "is_opportunity": True, "fit": 70, "eligibility": "not_eligible", "channel": "@b"}]
+    by_channel = eval_run.metrics_by_channel(sample)
+    check("eval: metrics per channel (the weak one shows its own misses)",
+          list(by_channel) == ["@a", "@b"] and by_channel["@a"]["recall"] == 1.0
+          and by_channel["@b"]["wrongly_excluded_as_ineligible"] == 1)
+
     fake_bot = AsyncMock()
     await bot.set_commands(fake_bot)
     calls = fake_bot.set_my_commands.call_args_list
@@ -820,7 +873,79 @@ async def test_eligibility() -> None:
                   for c in calls))
     check("unclear notification: warning + 'email the organisers' + link to the rules",
           "⚠️ Eligibility unclear" in text and "email the organisers" in text
-          and "Rules / contact: https://edugrants.uz/scholarships/oxford" in text)
+          and "Rules / contact: https://edugrants.uz/scholarships/oxford" in text and "Fit" not in text)
+
+
+async def test_extensions() -> None:
+    import pipeline
+    print("\n===== 11. Deadline extensions: the save follows the new post =====")
+    uid = "565656"
+    today = date.today()
+
+    def version(deadline, text):
+        return OpportunityData(title="Livops Internship", type="internship", deadline_raw=str(deadline),
+                               deadline_parsed=deadline, eligibility_requirements=None, eligible_countries=[],
+                               education_level=[], eligible_fields=[], benefits=[], funding_details=None,
+                               country="online", apply_url=None, application_fee=None, summary="x",
+                               is_opportunity=True, original_language="en"), text
+    old_opp, old_text = version(today - timedelta(days=2), "Livops internship, deadline passed")
+    old_id = await db.store_opportunity(old_opp, old_text, "@EduGrandsUz")
+    await db.record_action(old_id, uid, "saved")
+    new_opp, new_text = version(today + timedelta(days=10), "Livops: deadline extended!")
+    new_id = await db.store_opportunity(new_opp, new_text, "@EduGrandsUz")
+    check("extension of a saved post -> save carried over, returns the old #",
+          await pipeline.carry_over_save(new_id, new_opp, uid) == old_id and await db.latest_action(new_id, uid) == "saved")
+    check("...so deadline reminders now use the new deadline",
+          [o["id"] for o in await db.saved_with_deadlines(today) if o["user_id"] == uid] == [new_id])
+    check("not saved earlier -> nothing carried", await pipeline.carry_over_save(new_id, new_opp, "999") is None)
+    check("already acted on the new post -> left alone", await pipeline.carry_over_save(new_id, new_opp, uid) is None)
+
+    text = bot.format_score({"opportunity_id": new_id, "extends_saved": old_id, "opportunity": new_opp.model_dump(mode="json"),
+                             "match": {"eligibility": "eligible", "relevance_score": 30}})
+    check("notification explains the save moved", f"New post about #{old_id}, which you saved" in text)
+
+    await db.add_channel(uid, "@EduGrandsUz")
+    mon = monitor.ChannelMonitor(1, "0" * 32, None, notify=AsyncMock(), threshold=60, session=StringSession())
+    low = {"opportunity_id": new_id, "match_result_id": None, "extends_saved": old_id,
+           "opportunity": new_opp.model_dump(mode="json"), "match": {"relevance_score": 30, "eligibility": "eligible"}}
+    with patch("monitor.process_post", AsyncMock(return_value=low)):
+        await mon.handle_post("@edugrandsuz", 9001, new_text, [], None)
+    check("extension of a saved post is notified even with a low score",
+          any(c.args[0] == uid for c in mon.notify.await_args_list))
+    await db.remove_channel(uid, "@EduGrandsUz")
+
+
+async def test_multi_tool_agent() -> None:
+    import agent
+    print("\n===== 12. One message, several independent actions =====")
+    uid = "676767"
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ml"], skills=[], languages=[], goals="International ML research."))
+    selection = {"candidates": [{"content": {"parts": [
+        {"functionCall": {"name": "update_profile", "args": {"changes": [
+            {"field": "goals", "value": "fully funded international programs", "mode": "add"}]}}},
+        {"functionCall": {"name": "remember", "args": {"note": "Not interested in generic online certificate courses"}}},
+        {"functionCall": {"name": "remember", "args": {"note": "Not interested in generic online certificate courses"}}},
+        {"functionCall": {"name": "remember", "args": {"note": "Not interested in school-only competitions"}}},
+        {"functionCall": {"name": "general_question", "args": {"question": "x"}}},
+    ]}}]}
+    reply = {"candidates": [{"content": {"parts": [{"text": "Done: goals extended and 2 notes saved."}]}}]}
+    gemini = AsyncMock(side_effect=[SimpleNamespace(json=lambda: selection), SimpleNamespace(json=lambda: reply)])
+    with patch("agent.post_with_retries", gemini):
+        turn = await agent.run_agent(uid, "add to my goals: fully funded international programs. remember I'm not "
+                                          "interested in online certificate courses and school-only competitions")
+    check("all independent actions ran, in order (duplicate dropped, chit-chat dropped)",
+          [c["tool"] for c in turn.calls] == ["update_profile", "remember", "remember"])
+    check("goals extended (not replaced) + both notes stored",
+          (await db.get_user_profile(uid)).goals == "International ML research; fully funded international programs"
+          and [m["text"] for m in await db.get_memories(uid)] == ["Not interested in generic online certificate courses",
+                                                               "Not interested in school-only competitions"])
+    prompt = gemini.await_args_list[1].args[0]["contents"][0]["parts"][0]["text"]
+    check("reply prompt sees every call + the exact list of what ran",
+          "TOOL CALL 1 of 3: update_profile" in prompt and "TOOL CALL 3 of 3: remember" in prompt
+          and "ran ONLY: update_profile, remember, remember" in prompt)
+    check("still exactly 2 Gemini calls for the message", gemini.await_count == 2)
+    check("chat history records all tools", (await db.get_recent_chat(uid))[-1]["tool"] == "update_profile,remember,remember")
 
 
 class FakeClient:
@@ -860,8 +985,11 @@ async def test_backfill() -> None:
             country="online", apply_url=None, application_fee=None, summary=title, is_opportunity=True,
             original_language="en"), f"backfill seed {title}", "@EduGrandsUz")
 
-    async def fake_pipeline(text, channel, user_id):
+    post_dates = []
+
+    async def fake_pipeline(text, channel, user_id, post_date=None):
         """Like process_post: stores a match row for the user and returns the result."""
+        post_dates.append(post_date)
         scanning_flags.append((user_id, channel.lower()) in bot.tools.ACTIVE_SCANS)
         title = next(t for t in scores if text.startswith(t))
         match = MatchResult(opportunity_title=title, passed_hard_filters=True, relevance_score=scores[title],
@@ -891,6 +1019,9 @@ async def test_backfill() -> None:
         check("media-only post skipped", "" not in texts)
         check("posts older than `days` skipped", not any("ML grant" in t for t in texts))
         check("stops at the first too-old post (doesn't page further)", client.yielded == 5)
+        check("backfill passes each post's own date (year-less dates resolve from it)",
+              post_dates and all(isinstance(d, date) and d <= date.today() for d in post_dates)
+              and min(post_dates) < date.today())
         check("no summary message; notifications for scores >= 60, oldest first",
               events == [("notify", 102), ("notify", 105)])
         args = notify.await_args_list[0].args
@@ -976,6 +1107,8 @@ async def main() -> None:
     await test_reminders()
     await test_memory()
     await test_eligibility()
+    await test_extensions()
+    await test_multi_tool_agent()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 
