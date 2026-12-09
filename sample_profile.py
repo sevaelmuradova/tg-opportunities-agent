@@ -6,12 +6,12 @@ core eligibility logic), age over 18 (the "ages 14-18" exclusion) and AI-related
 from models import UserProfile
 
 SAMPLE_PROFILE = UserProfile(
-    location="Kazakhstan",
+    location="Uzbekistan",
     age=20,
     education_level="gap_year",
     fields_of_interest=["computer vision", "AI", "data science", "research opportunities"],
     skills=["C++", "OpenCV", "Python"],
-    languages=["Kazakh", "Russian", "English"],
+    languages=["Uzbek", "Russian", "English"],
     max_application_fee=20.0,
     no_fee_preferred=True,
     goals=(
