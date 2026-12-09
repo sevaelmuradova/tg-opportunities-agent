@@ -144,9 +144,9 @@ CASES = [
         ENGLISH,
         ("tool = update_profile with both changes", lambda t: t.tool == "update_profile" and t.result.get("ok") is True
          and {c["field"] for c in t.result.get("changes", [])} == {"languages", "skills"}),
-        ("languages: emoji fixed to IELTS 8, Uzbek + Russian kept",
+        ("languages: emoji fixed to IELTS 8, Kazakh + Russian kept",
          lambda t: (v := t.result["profile_now"]["languages"]) and not any("😍" in i for i in v)
-         and any("8" in i and "ielts" in i.lower() for i in v) and {"uzbek", "russian"} <= {i.lower() for i in v}),
+         and any("8" in i and "ielts" in i.lower() for i in v) and {"kazakh", "russian"} <= {i.lower() for i in v}),
         ("skills: IELTS removed, real skills kept",
          lambda t: (v := t.result["profile_now"]["skills"]) and "IELTS 8" not in v and "Python" in v),
         ("reply invents no skills", lambda t: not any(w in t.response for w in ("Excel", "Data Analysis", "Java"))),
@@ -230,7 +230,7 @@ async def main() -> None:
     # The emoji reproduces a real bug: Telegram turned "IELTS 8)" into "IELTS 😍" during /start.
     # Reproduces a real case: "IELTS 8)" became an emoji in /start, and "IELTS 8" landed in skills.
     await db.store_user_profile(USER, SAMPLE_PROFILE.model_copy(update={
-        "languages": ["Uzbek", "Russian", "English (IELTS 😍"], "skills": [*SAMPLE_PROFILE.skills, "IELTS 8"]}))
+        "languages": ["Kazakh", "Russian", "English (IELTS 😍"], "skills": [*SAMPLE_PROFILE.skills, "IELTS 8"]}))
     for opportunity, match in SEED:
         channel = "@Abror1600" if opportunity.title.startswith("NLP") else "@EduGrandsUz"
         opp_id = await db.store_opportunity(opportunity, f"seed: {opportunity.title}", channel)

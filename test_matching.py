@@ -93,7 +93,7 @@ IRRELEVANT_FIELD = make_opp(
     summary="A scholarship covering tuition for nursing and midwifery degrees.",
 )
 
-# Great fit for the profile, but an explicit age range a 19-year-old is outside of.
+# Great fit for the profile, but an explicit age range a 20-year-old is outside of.
 AGE_EXCLUDED = make_opp(
     title="Young AI Researchers Fellowship", type="fellowship",
     eligibility_requirements="Open to students aged 14-18 only.",

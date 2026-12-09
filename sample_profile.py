@@ -1,21 +1,21 @@
 """A made-up example user for the tests and pipeline_test.py (not a real person).
 
-The real users' profiles live in the database (/start). The tests rely on: age 19, gap year,
-Uzbekistan, ML-related interests (age-range, gap-year, country and fit checks).
+The real users' profiles live in the database (/start). The tests rely on: a gap year (the bot's
+core eligibility logic), age over 18 (the "ages 14-18" exclusion) and AI-related interests (fit checks).
 """
 from models import UserProfile
 
 SAMPLE_PROFILE = UserProfile(
-    location="Uzbekistan",
-    age=19,
+    location="Kazakhstan",
+    age=20,
     education_level="gap_year",
-    fields_of_interest=["ML", "AI", "data science", "robotics", "research opportunities"],
-    skills=["Python", "PyTorch", "SQL"],
-    languages=["Uzbek", "Russian", "English"],
-    max_application_fee=10.0,
+    fields_of_interest=["computer vision", "AI", "data science", "research opportunities"],
+    skills=["C++", "OpenCV", "Python"],
+    languages=["Kazakh", "Russian", "English"],
+    max_application_fee=20.0,
     no_fee_preferred=True,
     goals=(
-        "Wants international ML/AI programs, research internships and competitions; on a gap year "
-        "before university, looking for experience that strengthens applications."
+        "Looking for funded computer vision and AI research programs and hackathons abroad; taking a "
+        "gap year before applying to university."
     ),
 )
