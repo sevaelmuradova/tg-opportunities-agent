@@ -355,7 +355,7 @@ def format_feedback(feedback: list[dict]) -> str:
     '- DISMISSED (too expensive): SAT Prep Bootcamp [program; fields: test prep; fee: $50]'."""
     lines = []
     for f in feedback:
-        verdict = "SAVED" if f["action"] == "saved" else "DISMISSED"
+        verdict = {"saved": "SAVED", "applied": "APPLIED"}.get(f["action"], "DISMISSED")
         if f["action"] == "dismissed" and f.get("reason") in REASON_TEXT:
             verdict += f" ({REASON_TEXT[f['reason']]})"
         details = [f.get("type") or "?"]

@@ -166,6 +166,29 @@ CREATE INDEX IF NOT EXISTS user_memories_user ON user_memories (user_id, id);
 
 -- Newest post processed per channel (live or scan), so startup can catch up on posts published while
 -- the bot was off (monitor.catch_up).
+-- Weekly digest per user: which weekday (0 = Monday ... 6 = Sunday), on/off, and the last day one was
+-- sent (claimed), so each week's digest goes out once.
+CREATE TABLE IF NOT EXISTS digest_settings (
+    user_id   TEXT PRIMARY KEY,
+    weekday   INTEGER NOT NULL DEFAULT 6,
+    enabled   INTEGER NOT NULL DEFAULT 1,
+    last_sent DATE
+);
+
+-- Learning (learning.py): per-user notify threshold learned from feedback (NULL = the default) and
+-- when the weekly learning last ran; learned_rejected = "Learned:" notes the user deleted (never re-added).
+CREATE TABLE IF NOT EXISTS learning_state (
+    user_id        TEXT PRIMARY KEY,
+    threshold      INTEGER,
+    updated_at     TIMESTAMP,
+    feedback_count INTEGER
+);
+CREATE TABLE IF NOT EXISTS learned_rejected (
+    user_id TEXT,
+    text    TEXT,
+    PRIMARY KEY (user_id, text)
+);
+
 CREATE TABLE IF NOT EXISTS channel_progress (
     channel_username TEXT PRIMARY KEY COLLATE NOCASE,
     last_message_id  INTEGER,
@@ -232,6 +255,9 @@ async def init_db() -> None:
         for name, sql_type in MATCH_RESULT_COLUMNS:
             if name not in existing:
                 await db.execute(f"ALTER TABLE match_results ADD COLUMN {name} {sql_type}")
+        async with db.execute("PRAGMA table_info(notifications)") as cur:
+            if "explore" not in {row["name"] for row in await cur.fetchall()}:  # bandit: a borderline post sent to learn
+                await db.execute("ALTER TABLE notifications ADD COLUMN explore INTEGER DEFAULT 0")
         await db.commit()
 
 
@@ -393,6 +419,7 @@ WHERE lm.relevance_score >= :min_score          -- NULL (failed hard filters) ne
   AND (la.action IS NULL OR la.action != 'dismissed')
   AND (:type IS NULL OR o.type = :type)
   AND (:channel IS NULL OR o.source_channel = :channel COLLATE NOCASE)
+  AND (:include_closed OR o.deadline_parsed IS NULL OR o.deadline_parsed >= :today)
   AND ({keyword_clause})
 ORDER BY lm.relevance_score DESC, o.deadline_parsed
 LIMIT :limit
@@ -418,13 +445,15 @@ def normalize_channel(channel: str | None) -> str | None:
 
 async def search_opportunities(
     user_id: str, query: str, type: str | None = None, min_score: int = 50, limit: int = 5,
-    channel: str | None = None,
+    channel: str | None = None, include_closed: bool = False,
 ) -> list[dict]:
     """Opportunities matching ANY keyword (case-insensitive) in title/summary/fields/etc.,
     scored >= min_score for this user, not dismissed, best score first. Empty query = no keyword filter.
-    channel (e.g. '@EduGrandsUz', case-insensitive) limits results to posts from that channel."""
+    channel (e.g. '@EduGrandsUz', case-insensitive) limits results to posts from that channel.
+    Posts whose deadline has passed are left out unless include_closed (no deadline = open)."""
     params: dict = {"user_id": user_id, "type": type, "min_score": min_score, "limit": limit,
-                    "channel": normalize_channel(channel)}
+                    "channel": normalize_channel(channel), "include_closed": int(bool(include_closed)),
+                    "today": date.today().isoformat()}
     clauses = []
     for i, term in enumerate(search_terms(query)):
         params[f"t{i}"] = f"%{term}%"
@@ -574,17 +603,19 @@ DISMISS_REASONS = ("field", "cost", "eligibility", "known")  # not my field / to
 
 
 async def claim_notification(opportunity_id: int, user_id: str, match_result_id: int | None, source: str,
-                             channel_username: str | None = None, message_id: int | None = None) -> bool:
+                             channel_username: str | None = None, message_id: int | None = None,
+                             explore: bool = False) -> bool:
     """Reserve the right to notify this user about this opportunity. True = go ahead and send;
     False = already notified (a repost, a re-scan, or the live monitor and a backfill racing).
     Call release_notification() if sending then fails, so it can be retried later."""
     async with _connect() as db:
         cur = await db.execute(
             """
-            INSERT INTO notifications (opportunity_id, user_id, match_result_id, source, channel_username, message_id)
-            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+            INSERT INTO notifications (opportunity_id, user_id, match_result_id, source, channel_username, message_id,
+                                       explore)
+            VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
             """,
-            (opportunity_id, user_id, match_result_id, source, channel_username, message_id),
+            (opportunity_id, user_id, match_result_id, source, channel_username, message_id, int(explore)),
         )
         await db.commit()
         return cur.rowcount == 1
@@ -617,7 +648,7 @@ async def record_event(opportunity_id: int, user_id: str, event: str, detail: st
 
 async def get_feedback_examples(user_id: str, limit: int = 10, exclude_opportunity_id: int | None = None) -> list[dict]:
     """The user's most recent relevance feedback, newest first: opportunities whose LATEST action is
-    'saved' or 'dismissed' (with a reason). 'Seen it already' dismissals are left out: they say nothing
+    'saved', 'applied' or 'dismissed' (with a reason). 'Seen it already' dismissals are left out: they say nothing
     about relevance. exclude_opportunity_id keeps a post out of its own examples (rescans, evals)."""
     async with _connect() as db:
         async with db.execute(
@@ -628,7 +659,8 @@ async def get_feedback_examples(user_id: str, limit: int = 10, exclude_opportuni
             WHERE a.user_id = :user_id
               AND a.id = (SELECT MAX(id) FROM user_actions WHERE opportunity_id = a.opportunity_id
                           AND user_id = :user_id)
-              AND (a.action = 'saved' OR (a.action = 'dismissed' AND COALESCE(a.notes, '') != 'reason:known'))
+              AND (a.action IN ('saved', 'applied')
+                   OR (a.action = 'dismissed' AND COALESCE(a.notes, '') != 'reason:known'))
               AND (:exclude IS NULL OR o.id != :exclude)
             ORDER BY a.id DESC LIMIT :limit
             """,
@@ -782,11 +814,22 @@ async def get_memories(user_id: str, limit: int | None = None) -> list[dict]:
     return rows[::-1]
 
 
+LEARNED_PREFIX = "Learned: "  # notes written by learning.py (level 2)
+
+
 async def delete_memory(user_id: str, memory_id: int) -> bool:
+    """Delete a note. A deleted "Learned:" note is remembered as rejected, so learning never re-adds it."""
     async with _connect() as db:
-        cur = await db.execute("DELETE FROM user_memories WHERE id = ? AND user_id = ?", (memory_id, user_id))
+        async with db.execute("SELECT text FROM user_memories WHERE id = ? AND user_id = ?", (memory_id, user_id)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return False
+        await db.execute("DELETE FROM user_memories WHERE id = ? AND user_id = ?", (memory_id, user_id))
+        if row["text"].startswith(LEARNED_PREFIX):
+            await db.execute("INSERT INTO learned_rejected (user_id, text) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                             (user_id, row["text"].removeprefix(LEARNED_PREFIX)))
         await db.commit()
-        return cur.rowcount == 1
+        return True
 
 
 # ---------------------------------------------------------------- eligibility cache
@@ -894,3 +937,162 @@ async def recently_notified(user_id: str, days: int, exclude_id: int | None = No
             (user_id, f"-{int(days)} days", exclude_id),
         ) as cur:
             return [_row_to_dict(row) for row in await cur.fetchall()]
+
+
+# ---------------------------------------------------------------- weekly digest
+
+DIGEST_DEFAULT_WEEKDAY = 6  # Sunday
+
+
+async def all_user_ids() -> list[str]:
+    async with _connect() as db:
+        async with db.execute("SELECT user_id FROM user_profiles ORDER BY user_id") as cur:
+            return [row["user_id"] for row in await cur.fetchall()]
+
+
+async def get_digest_settings(user_id: str) -> dict:
+    """{weekday, enabled, last_sent}; defaults (Sunday, on) if the user never changed them."""
+    async with _connect() as db:
+        async with db.execute("SELECT weekday, enabled, last_sent FROM digest_settings WHERE user_id = ?",
+                              (user_id,)) as cur:
+            row = await cur.fetchone()
+    if row is None:
+        return {"weekday": DIGEST_DEFAULT_WEEKDAY, "enabled": True, "last_sent": None}
+    return {"weekday": row["weekday"], "enabled": bool(row["enabled"]), "last_sent": row["last_sent"]}
+
+
+async def set_digest_settings(user_id: str, enabled: bool | None = None, weekday: int | None = None) -> dict:
+    current = await get_digest_settings(user_id)
+    enabled = current["enabled"] if enabled is None else bool(enabled)
+    weekday = current["weekday"] if weekday is None else int(weekday)
+    async with _connect() as db:
+        await db.execute(
+            """
+            INSERT INTO digest_settings (user_id, weekday, enabled) VALUES (?, ?, ?)
+            ON CONFLICT (user_id) DO UPDATE SET weekday = excluded.weekday, enabled = excluded.enabled
+            """,
+            (user_id, weekday, int(enabled)),
+        )
+        await db.commit()
+    return await get_digest_settings(user_id)
+
+
+async def claim_digest(user_id: str, due: date, today: date) -> bool:
+    """Reserve this week's digest (due = the scheduled day). False = already sent since `due`."""
+    async with _connect() as db:
+        await db.execute("INSERT INTO digest_settings (user_id) VALUES (?) ON CONFLICT DO NOTHING", (user_id,))
+        cur = await db.execute(
+            "UPDATE digest_settings SET last_sent = ? WHERE user_id = ? AND (last_sent IS NULL OR last_sent < ?)",
+            (today.isoformat(), user_id, due.isoformat()),
+        )
+        await db.commit()
+        return cur.rowcount == 1
+
+
+async def release_digest(user_id: str, previous: str | None) -> None:
+    """Undo a claim after a failed send (network), so the next check retries."""
+    async with _connect() as db:
+        await db.execute("UPDATE digest_settings SET last_sent = ? WHERE user_id = ?", (previous, user_id))
+        await db.commit()
+
+
+async def undecided_notified(user_id: str, days: int, today: date) -> list[dict]:
+    """Opportunities this user was notified about in the last `days` days and hasn't saved, dismissed
+    or applied to, still open (deadline today or later, or none). Soonest deadline first."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT o.id, o.title, o.deadline_raw, o.deadline_parsed, o.apply_url, n.created_at AS notified_at
+            FROM notifications n JOIN opportunities o ON o.id = n.opportunity_id
+            WHERE n.user_id = ? AND n.created_at >= datetime('now', ?)
+              AND NOT EXISTS (SELECT 1 FROM user_actions a WHERE a.opportunity_id = o.id AND a.user_id = n.user_id)
+              AND (o.deadline_parsed IS NULL OR o.deadline_parsed >= ?)
+            ORDER BY o.deadline_parsed IS NULL, o.deadline_parsed, n.created_at DESC
+            """,
+            (user_id, f"-{int(days)} days", today.isoformat()),
+        ) as cur:
+            return [_row_to_dict(row) for row in await cur.fetchall()]
+
+
+async def acted_on(user_id: str) -> list[dict]:
+    """Opportunities this user saved, dismissed or applied to (any time): id, title, apply_url."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT DISTINCT o.id, o.title, o.apply_url FROM user_actions a JOIN opportunities o ON o.id = a.opportunity_id
+            WHERE a.user_id = ?
+            """,
+            (user_id,),
+        ) as cur:
+            return [_row_to_dict(row) for row in await cur.fetchall()]
+
+
+# ---------------------------------------------------------------- learning (learning.py)
+
+
+async def get_learning_state(user_id: str) -> dict:
+    async with _connect() as db:
+        async with db.execute("SELECT threshold, updated_at, feedback_count FROM learning_state WHERE user_id = ?",
+                              (user_id,)) as cur:
+            row = await cur.fetchone()
+    return dict(row) if row else {"threshold": None, "updated_at": None, "feedback_count": None}
+
+
+async def save_learning_state(user_id: str, threshold: int | None, feedback_count: int) -> None:
+    async with _connect() as db:
+        await db.execute(
+            """
+            INSERT INTO learning_state (user_id, threshold, updated_at, feedback_count)
+            VALUES (?, ?, CURRENT_TIMESTAMP, ?)
+            ON CONFLICT (user_id) DO UPDATE SET threshold = excluded.threshold, updated_at = CURRENT_TIMESTAMP,
+                                                feedback_count = excluded.feedback_count
+            """,
+            (user_id, threshold, feedback_count),
+        )
+        await db.commit()
+
+
+async def rejected_learned(user_id: str) -> list[str]:
+    async with _connect() as db:
+        async with db.execute("SELECT text FROM learned_rejected WHERE user_id = ?", (user_id,)) as cur:
+            return [row["text"] for row in await cur.fetchall()]
+
+
+async def replace_learned_notes(user_id: str, notes: list[str]) -> None:
+    """The weekly level-2 refresh: old "Learned:" notes out, the new ones in (the user's own notes stay)."""
+    async with _connect() as db:
+        await db.execute("DELETE FROM user_memories WHERE user_id = ? AND text LIKE ?", (user_id, LEARNED_PREFIX + "%"))
+        for note in notes:
+            await db.execute("INSERT INTO user_memories (user_id, text) VALUES (?, ?)", (user_id, LEARNED_PREFIX + note))
+        await db.commit()
+
+
+async def notified_decisions(user_id: str) -> list[dict]:
+    """Every notification for this user with the score it was sent at, whether it was a bandit
+    (explore) pick, and the user's latest decision on it (saved/applied/dismissed + reason, or None)."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT n.opportunity_id, COALESCE(n.explore, 0) AS explore,
+                   COALESCE(m.relevance_score, (SELECT relevance_score FROM match_results
+                                                WHERE opportunity_id = n.opportunity_id AND user_id = n.user_id
+                                                ORDER BY id DESC LIMIT 1)) AS score,
+                   (SELECT action FROM user_actions WHERE opportunity_id = n.opportunity_id AND user_id = n.user_id
+                    ORDER BY id DESC LIMIT 1) AS action,
+                   (SELECT notes FROM user_actions WHERE opportunity_id = n.opportunity_id AND user_id = n.user_id
+                    ORDER BY id DESC LIMIT 1) AS notes
+            FROM notifications n LEFT JOIN match_results m ON m.id = n.match_result_id
+            WHERE n.user_id = ?
+            """,
+            (user_id,),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
+
+
+async def explored_today(user_id: str) -> bool:
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT 1 FROM notifications WHERE user_id = ? AND explore = 1 AND date(created_at) = date('now')",
+            (user_id,),
+        ) as cur:
+            return await cur.fetchone() is not None

@@ -50,7 +50,7 @@ async def main() -> None:
         await app.start()
         await set_commands(app.bot)  # the "/" menu with descriptions
         await app.updater.start_polling()
-        reminder_task = asyncio.create_task(run_reminders(app.bot))  # deadline alerts + "remind me on..."
+        reminder_task = asyncio.create_task(run_reminders(app.bot, settings["threshold"]))  # deadline alerts + "remind me on..."
         catch_up_task = asyncio.create_task(monitor.catch_up())  # posts published while the bot was off
         logging.info("Bot, monitor and reminders running. Ctrl+C to stop.")
         try:

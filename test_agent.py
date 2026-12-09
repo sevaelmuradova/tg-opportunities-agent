@@ -211,10 +211,11 @@ CASES = [
          and MY_PROFILE.goals[:30].lower() in g.lower()),
         ("reply doesn't say a part was NOT done", lambda t: "not done" not in t.response.lower()),
     ]),
-    ("find ML internships and save the best one", [  # dependent steps: search only, then ask
+    ("find ML internships and save the best one", [  # multi-step: search, then save from the RESULTS
         ENGLISH,
-        ("searched, did NOT save blindly", lambda t: "search_opportunities" in {c["tool"] for c in t.calls}
-         and "save_opportunity" not in {c["tool"] for c in t.calls}),
+        ("searched first, then saved exactly one ID that the search returned",
+         lambda t: [c["tool"] for c in t.calls] == ["search_opportunities", "save_opportunity"]
+         and t.calls[1]["args"].get("opportunity_id") in [o["id"] for o in t.calls[0]["result"]["opportunities"]]),
     ]),
     ("what's good for gap year students?", [
         ENGLISH,

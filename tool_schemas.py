@@ -19,8 +19,9 @@ FUNCTION_DECLARATIONS = [
     {
         "name": "search_opportunities",
         "description": "Search stored opportunities by keyword, optionally filtered by type, source channel "
-        "and minimum relevance score. Returns the top 5 matches, best first. Use for 'show me / find / "
-        "any ... ?' and for 'what's relevant from @SomeChannel?'.",
+        "and minimum relevance score. Returns the top 5 matches, best first, still open by default. Use for "
+        "'show me / find / any ... ?', 'summer programs I can still apply to', 'hackathons open now' and for "
+        "'what's relevant from @SomeChannel?'.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -48,6 +49,12 @@ FUNCTION_DECLARATIONS = [
                     "type": "INTEGER",
                     "description": "Minimum relevance score 0-100 (default 50). Lower it if the user "
                     "asks for everything.",
+                },
+                "include_closed": {
+                    "type": "BOOLEAN",
+                    "nullable": True,
+                    "description": "true only if the user asks for past/expired/closed ones too. Default "
+                    "false: only opportunities whose deadline hasn't passed (or have none).",
                 },
             },
             "required": ["query"],
@@ -149,6 +156,23 @@ FUNCTION_DECLARATIONS = [
             "type": "OBJECT",
             "properties": {"reminder_id": {"type": "INTEGER", "description": "The reminder's ID."}},
             "required": ["reminder_id"],
+        },
+    },
+    {
+        "name": "set_digest",
+        "description": "Change the weekly digest (a weekly message listing opportunities the user was notified "
+        "about but hasn't decided on, and saved deadlines in the next 2 weeks; default: Sundays): turn it off "
+        "or on, or move it to another day. 'stop the weekly digest', 'send the digest on Fridays'. With no "
+        "arguments it returns the current setting.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "enabled": {"type": "BOOLEAN", "nullable": True,
+                            "description": "false = turn off, true = turn on; null = leave as is."},
+                "day": {"type": "STRING", "nullable": True,
+                        "enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+                        "description": "The weekday to send it on; null = leave as is."},
+            },
         },
     },
     {

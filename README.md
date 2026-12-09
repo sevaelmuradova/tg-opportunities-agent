@@ -92,7 +92,8 @@ Telegram language). You can also ask "why didn't I get #53?" to see how a post w
 - `/saved`: your saved opportunities
 - `/deadlines [days]`: saved opportunities due soon (default 7 days)
 - `/reminders`: reminders you scheduled, with Cancel buttons
-- `/memory`: what the bot remembers about you, with Forget buttons
+- `/digest`: your weekly digest right now (it also arrives automatically every Sunday morning; say "send the digest on Fridays" or "turn off the weekly digest" to change that)
+- `/memory`: what the bot remembers about you, with Forget buttons. After about 20 Save/Dismiss presses it also adds weekly "Learned: …" notes from your choices; forget one and it won't come back
 - `/cancel`: stop the profile setup
 - Anything else is a message to the agent, for example "add Python to my skills" or
   "tell me more about #4".

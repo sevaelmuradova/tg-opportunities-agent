@@ -21,6 +21,7 @@ import db
 import tools
 from bot import send_notification  # bot.py never imports monitor.py, so no import cycle
 from duplicates import notified_twin
+import learning
 from matcher import should_notify
 from pipeline import process_post
 
@@ -162,6 +163,7 @@ async def _backfill(client, channel: str, user_id: str, bot, days: int, threshol
     posts.reverse()  # oldest first, so notifications arrive in posting order
 
     matches, already_seen, failed = [], 0, 0
+    user_threshold = await learning.threshold_for(user_id, threshold)
     for i, message in enumerate(posts):
         if i:
             await asyncio.sleep(BACKFILL_DELAY)
@@ -173,8 +175,8 @@ async def _backfill(client, channel: str, user_id: str, bot, days: int, threshol
             logger.exception("Backfill: pipeline failed for %s/%s (user %s)", channel, message.id, user_id)
             failed += 1
             continue
-        if not (should_notify(result["match"], threshold) or result.get("extends_saved")):
-            continue
+        if not (should_notify(result["match"], user_threshold) or result.get("extends_saved")):
+            continue  # (no bandit picks in a backfill: 30 days of borderline posts at once would be noise)
         if await is_repost(result, user_id):
             already_seen += 1
             continue
@@ -293,12 +295,15 @@ class ChannelMonitor:
 
             score = result["match"]["relevance_score"]
             logger.info("%s/%s -> #%s score=%s (user %s)", channel, message_id, result["opportunity_id"], score, user_id)
-            if not (should_notify(result["match"], self.threshold) or result.get("extends_saved")):
-                continue
+            threshold = await learning.threshold_for(user_id, self.threshold)  # level 3: learned per user
+            if not (should_notify(result["match"], threshold) or result.get("extends_saved")):
+                if not await learning.should_explore(user_id, result["match"], threshold):
+                    continue
+                result = {**result, "explore": True}  # bandit: a borderline post, sent to learn from the answer
             if await is_repost(result, user_id):
                 continue
             if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
-                                               source, channel, message_id):
+                                               source, channel, message_id, explore=bool(result.get("explore"))):
                 continue  # already notified (same post, a repost in another channel, or a backfill)
             try:
                 await self.notify(user_id, text, bot_entities, channel, message_id, result)

@@ -4,6 +4,7 @@
    are left, and on the day itself. Each milestone is sent once (db.claim_deadline_alert). If the bot
    was offline on a milestone day, the alert for the nearest milestone still goes out (e.g. "5 days left").
 2. Custom reminders ("remind me about #26 on Friday"), created by the agent's set_reminder tool.
+3. The weekly digest (digest.py) and the weekly learning update (learning.py), in the same loop.
 
 run_forever() checks every CHECK_MINUTES, but sends only from REMINDER_HOUR (local time) onwards, so
 nothing arrives at night; after a restart, anything due today is sent at the next check.
@@ -134,11 +135,22 @@ async def check_once(bot, now: datetime | None = None) -> int:
     return sent
 
 
-async def run_forever(bot) -> None:
+async def run_forever(bot, threshold: int = 60) -> None:
     """Started by main.py as a background task in the same event loop as the bot and monitor."""
+    import digest  # (digest.py imports this module)
+    import learning
     while True:
         try:
             await check_once(bot)
         except Exception:  # a DB/Telegram hiccup must not kill the loop
             logger.exception("Reminder check failed")
+        try:
+            await digest.send_digests(bot)
+        except Exception:
+            logger.exception("Weekly digest check failed")
+        if datetime.now().hour >= REMINDER_HOUR:  # weekly learning from feedback (learning.py)
+            try:
+                await learning.run_weekly(threshold)
+            except Exception:
+                logger.exception("Learning update failed")
         await asyncio.sleep(CHECK_MINUTES * 60)

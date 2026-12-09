@@ -1,8 +1,11 @@
-"""Layer 4: conversational agent. String in -> string out, exactly 2 Gemini calls per message.
+"""Layer 4: conversational agent. String in -> string out, 2 Gemini calls per message (3-4 for multi-step).
 
 1. Tool selection: message + function declarations -> Gemini picks a tool and its arguments (native
    function calling, forced with mode ANY, so the output is always a valid tool call). A message asking
    several independent things gets several calls in that same response (max MAX_TOOLS).
+   Multi-step: a step that needs those results ("...and save the best two") comes back as the
+   pseudo-tool `then(step)`; after the tools run, another selection round sees their results and does
+   that step (max MAX_ROUNDS rounds). Messages without a dependent step cost nothing extra.
 2. Code runs the tools in order (tools.py, pure data operations; user_id injected here, never by the model).
 3. Response: message + every tool's name/args/result -> Gemini writes the reply in the user's language.
 """
@@ -21,7 +24,20 @@ from tools import TOOLS
 
 logger = logging.getLogger(__name__)
 
-TOOL_LIST = "\n".join(f"- {d['name']}: {d['description']}" for d in FUNCTION_DECLARATIONS)
+THEN_TOOL = {
+    "name": "then",
+    "description": "Only TOGETHER with other tool calls in this response: a further step of the user's request "
+    "that needs their results, e.g. 'find ML internships and save the best two' -> search_opportunities + "
+    "then('save the best two results'). It runs after the results are back. Never alone.",
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {"step": {"type": "STRING", "description": "The remaining step, in English, short."}},
+        "required": ["step"],
+    },
+}
+MAX_ROUNDS = 3  # selection rounds per message: the first + up to 2 dependent steps
+
+TOOL_LIST = "\n".join(f"- {d['name']}: {d['description']}" for d in [*FUNCTION_DECLARATIONS, THEN_TOOL])
 
 SELECTION_PROMPT = f"""You are an opportunity assistant inside a personal Telegram bot. The bot \
 collects opportunities (scholarships, internships, competitions, grants, fellowships, programs, \
@@ -39,8 +55,12 @@ of `changes` (lasting preferences as field "memory_note"). Example: "add travel 
 I hate online courses and I can't do school-only competitions" -> update_profile with changes [goals \
 add "travel", memory_note "Not interested in online courses", memory_note "Can't do school-only \
 competitions"]. Other independent actions: one tool call each, all in this response (max 3).
-- Don't plan steps that need another tool's result ("find ML internships and save the best one"): \
-do the first step only; the user will continue after seeing the results.
+- STEPS THAT NEED RESULTS ("find ML internships and save the best two", "show my saved ones and \
+remind me about the closest deadline"): call the first tool(s) now AND `then` with the remaining \
+step; you'll see the results and do it next. Never guess IDs you haven't seen.
+- "Still open", "can still apply/register", "not expired": search_opportunities already returns only \
+open opportunities (include_closed false). Kinds like "summer programs", "hackathons": put the topic \
+in query and the kind in type when one fits.
 - The user may write in Uzbek (Latin or Cyrillic), Russian or English. Tool arguments are in English.
 - "#3", "3-raqam", "№3", "number 3" all refer to opportunity ID 3.
 - You never need a user_id; it is filled in automatically.
@@ -220,39 +240,54 @@ MAX_TOOLS = 3  # independent actions per message ("add X to my goals and remembe
 
 
 async def _select_tools(message: str, profile_json: str = "null", history: list[dict] | None = None,
-                        memories: list[dict] | None = None) -> list[tuple[str, dict]]:
-    """LLM call 1: forced function calling. Usually one call; for a message asking several INDEPENDENT
-    things, Gemini returns several function calls in the same response (native parallel calling), up
-    to MAX_TOOLS, run in order. Still one LLM call. Steps that depend on another tool's result are not
-    chained: the reply asks the user to continue. The current profile is included so profile edits
-    target the right field; recent turns resolve "save it"; memory notes (with IDs) let "forget that"
-    find the note."""
+                        memories: list[dict] | None = None, done: list[dict] | None = None,
+                        step: str | None = None, allow_then: bool = True) -> tuple[list[tuple[str, dict]], str | None]:
+    """LLM call 1 (one per round): forced function calling. Usually one call; for a message asking several
+    INDEPENDENT things, Gemini returns several function calls in the same response (native parallel
+    calling), up to MAX_TOOLS, run in order. A step that needs their results comes back as `then`:
+    returned separately, and the next round (done = calls so far with results, step = what's left)
+    picks tools for it. The current profile is included so profile edits target the right field;
+    recent turns resolve "save it"; memory notes (with IDs) let "forget that" find the note.
+    Returns (calls, next step or None)."""
     system = (f"Today's date: {_today()}\n\n{SELECTION_PROMPT}\n"
               f"USER'S CURRENT PROFILE (JSON):\n{profile_json}\n\n"
               f"WHAT YOU REMEMBER ABOUT THE USER (memory notes, [ID] text):\n{format_memories(memories or [])}\n")
+    contents = [*_history_contents(history or []), {"role": "user", "parts": [{"text": message}]}]
+    if done:  # a later round: results as plain text (no functionCall replay: model fallback breaks signatures)
+        contents += [{"role": "model", "parts": [{"text": "I ran these tools:\n\n" + _calls_block(done)}]},
+                     {"role": "user", "parts": [{"text": f"Now do the remaining step: {step}\nUse the opportunity "
+                      "IDs from the results above. If the results make it impossible (e.g. nothing was found), "
+                      "call general_question instead of guessing."}]}]
+    declarations = [*FUNCTION_DECLARATIONS, THEN_TOOL] if allow_then else FUNCTION_DECLARATIONS
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [*_history_contents(history or []), {"role": "user", "parts": [{"text": message}]}],
-        "tools": [{"functionDeclarations": FUNCTION_DECLARATIONS}],
+        "contents": contents,
+        "tools": [{"functionDeclarations": declarations}],
         "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
         "generationConfig": {"temperature": 0},
     }
-    calls, seen = [], set()
+    calls, seen, then_step = [], set(), None
     for part in _parts(await post_with_retries(payload)):
         if call := part.get("functionCall"):
             name, args = call["name"], call.get("args") or {}
             key = (name, json.dumps(args, sort_keys=True))
-            if name not in TOOLS:
+            if name == "then":
+                if allow_then and then_step is None and (args.get("step") or "").strip():
+                    then_step = args["step"].strip()
+            elif name not in TOOLS:
                 logger.warning("Model picked unknown tool %r", name)
             elif key not in seen and len(calls) < MAX_TOOLS:  # same call twice = once
                 seen.add(key)
                 calls.append((name, args))
     if not calls:
-        logger.warning("No valid tool call returned; falling back to general_question")
-        calls = [("general_question", {"question": message})]
+        if then_step and not done:  # `then` alone: the step is the whole request
+            logger.info("`then` without a first tool; treating %r as a question", then_step)
+        else:
+            logger.warning("No valid tool call returned; falling back to general_question")
+        calls, then_step = [("general_question", {"question": message})], None
     if len(calls) > 1 and any(name == "general_question" for name, _ in calls):
         calls = [c for c in calls if c[0] != "general_question"]  # the reply answers chit-chat anyway
-    return calls
+    return calls, then_step
 
 
 async def _execute_tool(user_id: str, name: str, args: dict) -> dict:
@@ -330,10 +365,21 @@ async def run_agent(user_id: str, message: str) -> AgentTurn:
     profile = await db.get_user_profile(user_id)
     history = await db.get_recent_chat(user_id, HISTORY_TURNS, HISTORY_MINUTES)
     memories = await db.get_memories(user_id, MEMORY_NOTES)
-    selected = await _select_tools(message, profile.model_dump_json() if profile else "null", history, memories)
-    calls = []
-    for tool, args in selected:  # in order: e.g. a profile edit, then a note
-        calls.append({"tool": tool, "args": args, "result": await _execute_tool(user_id, tool, args)})
+    profile_json = profile.model_dump_json() if profile else "null"
+    calls, step, ran = [], None, set()
+    for round_no in range(MAX_ROUNDS):
+        selected, step = await _select_tools(message, profile_json, history, memories, done=calls or None, step=step,
+                                             allow_then=round_no < MAX_ROUNDS - 1)
+        if round_no and all(name == "general_question" for name, _ in selected):
+            break  # the step turned out impossible (e.g. nothing found): the reply explains
+        for tool, args in selected:  # in order: e.g. a profile edit, then a note
+            key = (tool, json.dumps(args, sort_keys=True))
+            if key in ran:
+                continue
+            ran.add(key)
+            calls.append({"tool": tool, "args": args, "result": await _execute_tool(user_id, tool, args)})
+        if not step:
+            break
     if any(c["tool"] in ("remember", "forget", "update_profile") for c in calls):  # reply sees notes as they are now
         memories = await db.get_memories(user_id, MEMORY_NOTES)
     response = await _write_response(message, calls, history[-RESPONSE_HISTORY_TURNS:], memories)

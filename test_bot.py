@@ -1281,6 +1281,268 @@ async def test_prefilter() -> None:
             web_check=False)).passed_hard_filters is False)
 
 
+async def test_digest() -> None:
+    import digest
+    import tools
+    from telegram.error import NetworkError
+    print("\n===== 17. Weekly digest =====")
+    uid, chat = "868686", 868686
+    today = date.today()
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+
+    async def seed(title, deadline, action=None, days_ago=1):
+        opp = OpportunityData(title=title, type="competition", deadline_raw=str(deadline) if deadline else None,
+                              deadline_parsed=deadline, eligibility_requirements=None, eligible_countries=[],
+                              education_level=[], eligible_fields=[], benefits=[], funding_details=None,
+                              country="online", apply_url=None, application_fee=None, summary=title,
+                              is_opportunity=True, original_language="en")
+        opp_id = await db.store_opportunity(opp, f"digest seed {title}", "@DigestChan")
+        await db.claim_notification(opp_id, uid, None, "live", "@DigestChan", opp_id)
+        await sql("UPDATE notifications SET created_at = datetime('now', ?) WHERE opportunity_id = ? AND user_id = ?",
+                  (f"-{days_ago} days", opp_id, uid))
+        if action:
+            await db.record_action(opp_id, uid, action)
+        return opp_id
+
+    open_one = await seed("Open Hackathon", today + timedelta(days=5))
+    rolling = await seed("Rolling Program", None)
+    saved = await seed("Saved Grant", today + timedelta(days=3), "saved")
+    dismissed = await seed("Dismissed Camp", today + timedelta(days=6), "dismissed")
+    applied = await seed("Applied Prize", today + timedelta(days=6), "applied")
+    expired = await seed("Expired Contest", today - timedelta(days=1))
+    old = await seed("Old News Fellowship", today + timedelta(days=20), days_ago=10)
+    twin = await seed("Saved: Grant", today + timedelta(days=3))  # repost of the saved one, other punctuation
+
+    text = await digest.build_digest(uid, today)
+    check("undecided + open notified posts listed, soonest deadline first, 'no deadline' last",
+          text is not None and text.index(f"#{open_one}") < text.index(f"#{rolling}") and "5 days left" in text)
+    check("saved post in its own 'closing soon' section",
+          f"#{saved}" in text.split("Saved, closing")[1] and f"#{saved}" not in text.split("Saved, closing")[0])
+    check("dismissed / applied / expired / notified >7 days ago -> left out",
+          not any(f"#{i} " in text for i in (dismissed, applied, expired, old)))
+    check("a repost of a saved post (same title up to punctuation) isn't listed as undecided", f"#{twin} " not in text)
+    check("nothing to report -> None", await digest.build_digest("000000", today) is None)
+
+    check("due date = the latest scheduled weekday on or before today",
+          digest.due_date(today.weekday(), today) == today
+          and digest.due_date((today.weekday() + 1) % 7, today) == today - timedelta(days=6))
+
+    await db.set_digest_settings(uid, weekday=today.weekday())
+    fake = AsyncMock()
+    morning = datetime.combine(today, datetime.min.time()).replace(hour=digest.REMINDER_HOUR)
+    await digest.send_digests(fake, morning - timedelta(hours=1))
+    check("before REMINDER_HOUR nothing is sent", not sent_to(fake, chat))
+    fake.send_message.side_effect = NetworkError("down")
+    await digest.send_digests(fake, morning)
+    fake.send_message.side_effect = None
+    fake.reset_mock()
+    await digest.send_digests(fake, morning)
+    check("network failure -> released, the next check sends it", len(sent_to(fake, chat)) == 1
+          and "weekly digest" in sent_to(fake, chat)[0])
+    await digest.send_digests(fake, morning + timedelta(hours=3))
+    check("sent once per week", len(sent_to(fake, chat)) == 1)
+
+    await sql("UPDATE digest_settings SET last_sent = NULL WHERE user_id = ?", (uid,))
+    await db.set_digest_settings(uid, weekday=(today.weekday() + 1) % 7)  # its day was 6 days ago
+    fake.reset_mock()
+    await digest.send_digests(fake, morning)
+    check("scheduled day more than 2 days ago (bot was off) -> skipped, no stale digest", not sent_to(fake, chat))
+    await db.set_digest_settings(uid, enabled=False, weekday=today.weekday())
+    await digest.send_digests(fake, morning)
+    check("turned off -> not sent", not sent_to(fake, chat))
+
+    result = await tools.set_digest(uid, day="Fri")
+    check("set_digest('Fri') -> Friday and back on", result["digest"] == {**result["digest"], "enabled": True, "day": "Friday"}
+          and (await db.get_digest_settings(uid))["weekday"] == 4)
+    check("set_digest(enabled=False) -> off, day kept", (await tools.set_digest(uid, enabled=False))["digest"]["enabled"] is False
+          and (await db.get_digest_settings(uid))["weekday"] == 4)
+    check("unknown day -> error", "error" in await tools.set_digest(uid, day="someday"))
+
+    update, context = make_update("/digest"), make_context()
+    update.effective_user.id = chat
+    await bot.digest_cmd(update, context)
+    reply = update.message.last_reply()
+    check("/digest shows the digest now + that the automatic one is off",
+          f"#{open_one}" in reply and "is off" in reply)
+
+
+async def test_multi_step() -> None:
+    import agent
+    import tools
+    print("\n===== 18. Multi-step: a step that needs the previous results =====")
+    uid = "878787"
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+    today = date.today()
+    ids = {}
+    for title, score, deadline in (("ML Intern A", 90, today + timedelta(days=9)), ("ML Intern B", 80, None),
+                                   ("ML Intern C", 70, today + timedelta(days=30)),
+                                   ("ML Intern Closed", 95, today - timedelta(days=2))):
+        opp = OpportunityData(title=title, type="internship", deadline_raw=None, deadline_parsed=deadline,
+                              eligibility_requirements=None, eligible_countries=[], education_level=[],
+                              eligible_fields=["ML"], benefits=[], funding_details=None, country="online",
+                              apply_url=None, application_fee=None, summary=title, is_opportunity=True,
+                              original_language="en")
+        ids[title] = await db.store_opportunity(opp, f"multistep seed {title}", "@StepChan")
+        await db.store_match_result(ids[title], MatchResult(opportunity_title=title, passed_hard_filters=True,
+                                    relevance_score=score, match_explanation="x", action="worth_a_look"), uid)
+
+    found = await tools.search_opportunities(uid, "", "internship")
+    check("search: closed (deadline passed) left out by default, no-deadline kept",
+          [o["id"] for o in found["opportunities"]] == [ids["ML Intern A"], ids["ML Intern B"], ids["ML Intern C"]])
+    check("search: include_closed=true brings it back",
+          ids["ML Intern Closed"] in [o["id"] for o in (await tools.search_opportunities(uid, "", "internship",
+                                                                                         include_closed=True))["opportunities"]])
+
+    def response(*calls, text=None):
+        parts = [{"text": text}] if text else [{"functionCall": {"name": n, "args": a}} for n, a in calls]
+        return SimpleNamespace(json=lambda: {"candidates": [{"content": {"parts": parts}}]})
+
+    gemini = AsyncMock(side_effect=[
+        response(("search_opportunities", {"query": "", "type": "internship"}), ("then", {"step": "save the best two"})),
+        response(("save_opportunity", {"opportunity_id": ids["ML Intern A"]}),
+                 ("save_opportunity", {"opportunity_id": ids["ML Intern B"]})),
+        response(text="Found 3 and saved the best two."),
+    ])
+    with patch("agent.post_with_retries", gemini):
+        turn = await agent.run_agent(uid, "find ML internships and save the best two")
+    check("round 1 searched, round 2 saved the two best IDs from the results",
+          [c["tool"] for c in turn.calls] == ["search_opportunities", "save_opportunity", "save_opportunity"]
+          and {o["id"] for o in await db.get_saved_opportunities(uid)} == {ids["ML Intern A"], ids["ML Intern B"]})
+    round2 = gemini.await_args_list[1].args[0]
+    check("round 2 sees the search results + the remaining step",
+          "I ran these tools" in json.dumps(round2["contents"]) and "save the best two" in json.dumps(round2["contents"])
+          and "ML Intern A" in json.dumps(round2["contents"]))
+    check("3 Gemini calls (one extra round), the reply lists all three calls",
+          gemini.await_count == 3 and "TOOL CALL 3 of 3: save_opportunity"
+          in gemini.await_args_list[2].args[0]["contents"][0]["parts"][0]["text"])
+
+    gemini = AsyncMock(side_effect=[
+        response(("search_opportunities", {"query": "", "type": "grant"}), ("then", {"step": "save the best one"})),
+        response(("general_question", {"question": "nothing found"})),
+        response(text="No grants found, so nothing was saved."),
+    ])
+    with patch("agent.post_with_retries", gemini):
+        turn = await agent.run_agent(uid, "find grants and save the best one")
+    check("nothing found -> step 2 gives up (no guessed save), reply says so",
+          [c["tool"] for c in turn.calls] == ["search_opportunities"]
+          and "nothing was saved" in gemini.await_args_list[2].args[0]["contents"][0]["parts"][0]["text"].lower())
+
+    gemini = AsyncMock(side_effect=[response(("get_saved", {})), response(text="Your saved ones.")])
+    with patch("agent.post_with_retries", gemini):
+        await agent.run_agent(uid, "show my saved ones")
+    check("no dependent step -> still exactly 2 Gemini calls", gemini.await_count == 2)
+
+    steps = [response(("get_saved", {}), ("then", {"step": "again"}))] * 2 + [
+        response(("get_deadlines", {}), ("then", {"step": "more"})), response(text="ok")]
+    gemini = AsyncMock(side_effect=steps)
+    with patch("agent.post_with_retries", gemini):
+        turn = await agent.run_agent(uid, "loop forever")
+    last_round = gemini.await_args_list[2].args[0]["tools"][0]["functionDeclarations"]
+    check("at most 3 rounds; the last round can't ask for another step",
+          gemini.await_count == 4 and "then" not in [d["name"] for d in last_round])
+
+
+async def test_learning() -> None:
+    import learning
+    print("\n===== 19. Learning: learned preferences, personal threshold, bandit =====")
+
+    def rows(n, score, action, explore=0, notes=None):
+        return [{"opportunity_id": 0, "explore": explore, "score": score, "action": action, "notes": notes}] * n
+
+    base = rows(22, 90, "saved")
+    check("level 3: fewer than 30 decisions -> threshold unchanged",
+          learning.threshold_rule(rows(20, 62, "dismissed"), 60) == 60)
+    check("level 3: posts just above the threshold mostly dismissed -> +5",
+          learning.threshold_rule(base + rows(8, 63, "dismissed"), 60) == 65)
+    check("level 3: 'seen it already' dismissals don't count",
+          learning.threshold_rule(base + rows(8, 63, "dismissed", notes="reason:known"), 60) == 60)
+    check("level 3: bandit posts below the threshold often saved -> -5",
+          learning.threshold_rule(base + rows(5, 64, "saved") + rows(2, 55, "saved", 1) + rows(1, 52, "dismissed", 1), 60) == 55)
+    check("level 3: stays within 45..80",
+          learning.threshold_rule(base + rows(8, 82, "dismissed"), 80) == 80
+          and learning.threshold_rule(base + rows(3, 42, "applied", 1), 45) == 45)
+
+    check("bandit candidates: just below the threshold, fits, not ruled out",
+          learning.explore_candidate({"relevance_score": 55, "eligibility": "eligible"}, 60)
+          and not learning.explore_candidate({"relevance_score": 45, "eligibility": "eligible"}, 60)
+          and not learning.explore_candidate({"relevance_score": 55, "eligibility": "not_eligible"}, 60)
+          and not learning.explore_candidate({"relevance_score": 55, "passed_hard_filters": False}, 60))
+
+    uid = "898989"
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+    with patch("learning.EPSILON", 0.15):
+        check("bandit: rng above EPSILON -> not sent",
+              not await learning.should_explore(uid, {"relevance_score": 55}, 60, rng=lambda: 0.9))
+        check("bandit: rng below EPSILON -> sent", await learning.should_explore(uid, {"relevance_score": 55}, 60, rng=lambda: 0.0))
+
+    opp_ids = []
+    for i in range(21):
+        opp = OpportunityData(title=f"Paid course {i}", type="program", deadline_raw=None, eligibility_requirements=None,
+                              eligible_countries=[], education_level=[], eligible_fields=["marketing"], benefits=[],
+                              funding_details=None, country="online", apply_url=None, application_fee="$100",
+                              summary="x", is_opportunity=True, original_language="en")
+        opp_ids.append(await db.store_opportunity(opp, f"learning seed {i}", "@LearnChan"))
+        await db.record_action(opp_ids[-1], uid, "dismissed", notes="reason:cost")
+    await db.add_memory(uid, "I can't travel before June")
+    await db.add_memory(uid, db.LEARNED_PREFIX + "Prefers offline events")
+    old_learned = [m for m in await db.get_memories(uid) if m["text"].startswith(db.LEARNED_PREFIX)][0]
+    await db.delete_memory(uid, old_learned["id"])
+    check("deleting a learned note remembers it as rejected", await db.rejected_learned(uid) == ["Prefers offline events"])
+
+    fake = AsyncMock(return_value=learning.LearnedPreferences(notes=["Usually dismisses paid online courses",
+                                                                     "Prefers offline events"]))
+    with patch("learning.generate_structured", fake):
+        check("level 2: under 20 decisions -> nothing learned",
+              await learning.refresh_preferences(uid, (await db.get_feedback_examples(uid, limit=60))[:19]) is None
+              and fake.await_count == 0)
+        result = await learning.weekly_update(uid, 60)
+    prompt = fake.await_args.args[1]
+    notes = [m["text"] for m in await db.get_memories(uid)]
+    check("level 2: learned notes stored as 'Learned: ...'; a rejected one is never re-added; own notes kept",
+          result["notes"] == ["Usually dismisses paid online courses"]
+          and "Learned: Usually dismisses paid online courses" in notes and "Learned: Prefers offline events" not in notes
+          and "I can't travel before June" in notes)
+    check("level 2: the prompt sees decisions with reasons + what was removed before",
+          "DISMISSED (reason: cost): Paid course" in prompt and "Prefers offline events" in prompt)
+    with patch("learning.generate_structured", fake):
+        fake.reset_mock()
+        check("weekly: a second run within the week does nothing", await learning.run_weekly(60) == 0
+              or fake.await_count == 0)
+        fake.reset_mock()
+        await learning.weekly_update(uid, 60)
+        check("no new decisions since the last run -> no Gemini call", fake.await_count == 0)
+
+    await db.save_learning_state(uid, 70, 21)
+    check("learned threshold is used for this user only",
+          await learning.threshold_for(uid, 60) == 70 and await learning.threshold_for("000001", 60) == 60)
+
+    notify = AsyncMock()
+    mon = monitor.ChannelMonitor(1, "h", None, notify, threshold=60)
+    await db.add_channel(uid, "@LearnChan")
+    seed = OpportunityData(title="Borderline ML Camp", type="program", deadline_raw=None, eligibility_requirements=None,
+                           eligible_countries=[], education_level=[], eligible_fields=["ML"], benefits=[],
+                           funding_details=None, country="online", apply_url=None, application_fee=None, summary="x",
+                           is_opportunity=True, original_language="en")
+    camp = await db.store_opportunity(seed, "learning seed camp", "@LearnChan")
+    result = {"opportunity_id": camp, "match_result_id": None, "opportunity": seed.model_dump(mode="json"),
+              "match": {"relevance_score": 65, "eligibility": "eligible", "fit_score": 65, "passed_hard_filters": True}}
+    with patch("monitor.process_post", AsyncMock(return_value=result)), \
+            patch("learning.should_explore", AsyncMock(return_value=False)):
+        check("score 65 >= default 60 but < learned 70 -> not sent", await mon.handle_post("@LearnChan", 1, "x") == 0)
+    with patch("monitor.process_post", AsyncMock(return_value=result)), \
+            patch("learning.should_explore", AsyncMock(return_value=True)):
+        check("bandit pick -> sent, marked explore", await mon.handle_post("@LearnChan", 2, "x") == 1
+              and notify.await_args.args[-1]["explore"] is True
+              and (await db.notified_decisions(uid))[0]["explore"] == 1)
+    check("explore notification says it's a borderline match",
+          "Borderline match" in bot.format_score(notify.await_args.args[-1]))
+    check("one bandit pick a day at most", await db.explored_today(uid))
+    await db.remove_channel(uid, "@LearnChan")
+
+
 async def main() -> None:
     await db.init_db()
     await test_start_flow()
@@ -1303,6 +1565,9 @@ async def main() -> None:
     await test_catch_up()
     await test_duplicates()
     await test_prefilter()
+    await test_digest()
+    await test_multi_step()
+    await test_learning()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 
@@ -1313,7 +1578,9 @@ if __name__ == "__main__":
     os.environ["DB_PATH"] = path
     try:
         # the duplicate check calls Gemini (embeddings + judge): off for every test but its own
-        with patch("monitor.notified_twin", AsyncMock(return_value=None)):
+        # ...and the bandit is random: off too (its own test drives it with a fixed rng)
+        with patch("monitor.notified_twin", AsyncMock(return_value=None)), \
+                patch("learning.EPSILON", 0.0):
             asyncio.run(main())
     finally:
         os.remove(path)

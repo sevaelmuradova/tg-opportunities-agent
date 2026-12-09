@@ -43,19 +43,22 @@ async def _require_opportunity(opportunity_id: int) -> dict:
 
 
 async def search_opportunities(user_id: str, query: str = "", type: str | None = None, min_score: int = 50,
-                               channel: str | None = None) -> dict:
+                               channel: str | None = None, include_closed: bool = False) -> dict:
     channel = db.normalize_channel(channel)
     results = None
     if (query or "").strip():
         try:  # semantic: rank everything that passes the filters by meaning
-            candidates = await db.search_opportunities(user_id, "", type, int(min_score), limit=200, channel=channel)
+            candidates = await db.search_opportunities(user_id, "", type, int(min_score), limit=200, channel=channel,
+                                                       include_closed=bool(include_closed))
             results = await semantic.rank(query, candidates)
         except Exception as exc:  # embedding API down/unavailable -> plain keyword search
             # (exc.__class__, not type(exc): the `type` parameter shadows the builtin here)
             logger.warning("Semantic search failed (%s: %s); using keyword search", exc.__class__.__name__, exc)
     if results is None:
-        results = await db.search_opportunities(user_id, query or "", type, int(min_score), channel=channel)
+        results = await db.search_opportunities(user_id, query or "", type, int(min_score), channel=channel,
+                                                include_closed=bool(include_closed))
     out = {"query": query, "type": type, "min_score": min_score,
+           "deadlines": "including closed ones" if include_closed else "only still open (deadline not passed)",
            "count": len(results), "opportunities": [_brief(o) for o in results]}
     if channel:
         # Only already-processed posts are searchable. Spell out which case this is, so the reply
@@ -330,6 +333,34 @@ async def forget(user_id: str, memory_id: int) -> dict:
             "notes": [{"memory_id": m["id"], "note": m["text"]} for m in await db.get_memories(user_id)]}
 
 
+# ---------------------------------------------------------------- weekly digest
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _digest_brief(settings: dict) -> dict:
+    return {"enabled": settings["enabled"], "day": WEEKDAYS[settings["weekday"]].capitalize(),
+            "what": "Every week: opportunities notified in the last 7 days you haven't saved/dismissed yet, and "
+                    "saved ones closing within 2 weeks. /digest shows it now."}
+
+
+async def set_digest(user_id: str, enabled: bool | None = None, day: str | None = None) -> dict:
+    """Turn the weekly digest on/off or move it to another weekday."""
+    weekday = None
+    if day:
+        key = day.strip().lower()
+        matches = [i for i, name in enumerate(WEEKDAYS) if name.startswith(key[:3])]
+        if not matches:
+            return {"error": f"Unknown day '{day}'; use a weekday name like 'friday'"}
+        weekday = matches[0]
+    if enabled is None and weekday is None:
+        return {"ok": True, "unchanged": True, "digest": _digest_brief(await db.get_digest_settings(user_id))}
+    if weekday is not None and enabled is None:
+        enabled = True  # "send it on Fridays" also means "send it"
+    settings = await db.set_digest_settings(user_id, enabled=enabled, weekday=weekday)
+    return {"ok": True, "digest": _digest_brief(settings)}
+
+
 TOOLS = {
     "search_opportunities": search_opportunities,
     "get_saved": get_saved,
@@ -345,4 +376,5 @@ TOOLS = {
     "cancel_reminder": cancel_reminder,
     "remember": remember,
     "forget": forget,
+    "set_digest": set_digest,
 }

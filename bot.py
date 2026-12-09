@@ -1,6 +1,6 @@
 """Layer 5, Part B: bot interface (python-telegram-bot v21+, async).
 
-Commands: /start (profile setup), /channels, /saved, /deadlines, /reminders, /memory, /cancel, /help.
+Commands: /start (profile setup), /channels, /saved, /deadlines, /reminders, /digest, /memory, /cancel, /help.
 Plain text -> agent.handle_message(). @channel or t.me link -> add a monitored channel.
 send_notification() is called by the monitor for relevant new posts.
 
@@ -9,6 +9,7 @@ user_id everywhere = the Telegram user id as a string (in private chats it is al
 import html
 import logging
 import re
+from datetime import date
 
 import httpx
 from telegram import (
@@ -152,6 +153,9 @@ def format_score(result: dict) -> str:
     if result.get("extends_saved"):
         lines += ["", f"⏰ New post about #{result['extends_saved']}, which you saved (deadline extended?). "
                       "Your save moved here, so reminders use this deadline."]
+    if result.get("explore"):
+        lines += ["", "🔍 Borderline match: it scored just below what I usually send. Save or Dismiss tells me "
+                      "whether posts like this are worth sending you."]
     if match.get("eligibility") == "unclear" or (not match.get("eligibility") and match.get("education_flag")):
         lines += ["", f"⚠️ Eligibility unclear: {match.get('education_flag') or match.get('eligibility_reason')}"]
         if opp.get("apply_url"):
@@ -484,11 +488,29 @@ async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(text, reply_markup=markup)
 
 
+async def digest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The weekly digest on demand, plus when it's sent automatically."""
+    if not _allowed(update, context):
+        return
+    import digest  # lazy: digest -> reminders -> bot
+    user_id = _uid(update)
+    today = date.today()
+    text = await digest.build_digest(user_id, today) or (
+        "📬 Nothing for a digest right now: no open opportunities from the last 7 days that you haven't "
+        f"decided on, and no saved deadlines in the next {digest.SAVED_WINDOW} days.")
+    settings = await db.get_digest_settings(user_id)
+    schedule = (f"Sent automatically every {digest.WEEKDAYS[settings['weekday']].capitalize()} morning. "
+                'Change it in chat: "send the digest on Fridays" or "turn off the weekly digest".'
+                if settings["enabled"] else 'The automatic weekly digest is off. Say "turn on the weekly digest" to restart it.')
+    await update.message.reply_text(to_html(text + "\n\n" + schedule), parse_mode=ParseMode.HTML,
+                                    disable_web_page_preview=True)
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/start - set up your profile\n/channels - channels I monitor for you\n/saved - your saved "
         "opportunities\n/deadlines [days] - upcoming deadlines (default 7)\n/reminders - scheduled reminders"
-        "\n/memory - what I remember about you\n\nOr just write to me in Uzbek, Russian or English, e.g. "
+        "\n/digest - your weekly digest, now\n/memory - what I remember about you\n\nOr just write to me in Uzbek, Russian or English, e.g. "
         "\"remind me about #26 on Friday\"."
     )
 
@@ -596,19 +618,19 @@ async def send_notification(bot, user_id: str, post_text: str, post_entities: li
 
 # The menu Telegram shows when the user types "/". Telegram picks the description list matching the
 # user's app language (language_code); None = the default for every other language.
-COMMANDS = ("start", "channels", "saved", "deadlines", "reminders", "memory", "help", "cancel")
+COMMANDS = ("start", "channels", "saved", "deadlines", "reminders", "digest", "memory", "help", "cancel")
 COMMAND_DESCRIPTIONS = {
     None: ("Set up or redo your profile", "Channels I monitor for you (add / remove)",
            "Your saved opportunities", "Saved deadlines coming up (e.g. /deadlines 30)",
-           "Your scheduled reminders", "What I remember about you", "How to use this bot",
+           "Your scheduled reminders", "Your weekly digest, now", "What I remember about you", "How to use this bot",
            "Stop the profile setup"),
     "uz": ("Profilni sozlash yoki qayta to'ldirish", "Kuzatiladigan kanallar (qo'shish / o'chirish)",
            "Saqlangan imkoniyatlar", "Yaqinlashayotgan dedlaynlar (masalan /deadlines 30)",
-           "Rejalashtirilgan eslatmalar", "Siz haqingizda nimalarni eslab qolganim", "Botdan foydalanish",
+           "Rejalashtirilgan eslatmalar", "Haftalik dayjest, hozir", "Siz haqingizda nimalarni eslab qolganim", "Botdan foydalanish",
            "Profil sozlashni to'xtatish"),
     "ru": ("Настроить или заново заполнить профиль", "Каналы, которые я отслеживаю (добавить / удалить)",
            "Сохранённые возможности", "Ближайшие дедлайны (например /deadlines 30)",
-           "Запланированные напоминания", "Что я о вас помню", "Как пользоваться ботом",
+           "Запланированные напоминания", "Еженедельная сводка сейчас", "Что я о вас помню", "Как пользоваться ботом",
            "Остановить настройку профиля"),
 }
 
@@ -676,6 +698,7 @@ def build_application(token: str, allowed_users: set[int] | None = None) -> Appl
     app.add_handler(CommandHandler("saved", saved_cmd))
     app.add_handler(CommandHandler("deadlines", deadlines_cmd))
     app.add_handler(CommandHandler("reminders", reminders_cmd))
+    app.add_handler(CommandHandler("digest", digest_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(MessageHandler(ADD_CHANNEL & text_only, add_channel_msg))
