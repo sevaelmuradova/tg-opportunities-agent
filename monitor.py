@@ -20,6 +20,7 @@ from telethon.tl.functions.channels import JoinChannelRequest
 import db
 import tools
 from bot import send_notification  # bot.py never imports monitor.py, so no import cycle
+from duplicates import notified_twin
 from matcher import should_notify
 from pipeline import process_post
 
@@ -118,6 +119,17 @@ def _count(n: int, singular: str, plural: str) -> str:
     return f"{n} {singular if n == 1 else plural}"
 
 
+async def is_repost(result: dict, user_id: str) -> bool:
+    """The same opportunity, posted again in other words, that this user was already notified about
+    (duplicates.py). A post that moved a save (extends_saved) is always sent."""
+    if result.get("extends_saved"):
+        return False
+    twin = await notified_twin(result["opportunity_id"], result.get("opportunity") or {}, user_id)
+    if twin is not None:
+        logger.info("#%s not notified to %s: same opportunity as #%s", result["opportunity_id"], user_id, twin)
+    return twin is not None
+
+
 async def backfill_channel(client, channel: str, user_id: str, bot, days: int = 30, threshold: int = 60) -> dict:
     """Fetch posts from the last `days` days and run each through the pipeline.
 
@@ -162,6 +174,9 @@ async def _backfill(client, channel: str, user_id: str, bot, days: int, threshol
             failed += 1
             continue
         if not (should_notify(result["match"], threshold) or result.get("extends_saved")):
+            continue
+        if await is_repost(result, user_id):
+            already_seen += 1
             continue
         if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
                                            "backfill", channel, message.id):
@@ -279,6 +294,8 @@ class ChannelMonitor:
             score = result["match"]["relevance_score"]
             logger.info("%s/%s -> #%s score=%s (user %s)", channel, message_id, result["opportunity_id"], score, user_id)
             if not (should_notify(result["match"], self.threshold) or result.get("extends_saved")):
+                continue
+            if await is_repost(result, user_id):
                 continue
             if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
                                                source, channel, message_id):

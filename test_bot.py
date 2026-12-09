@@ -1174,6 +1174,113 @@ class db_reset_notified:
         return False
 
 
+async def test_duplicates() -> None:
+    print("\n===== 15. Same opportunity posted twice in other words: notified once =====")
+    from array import array
+    import duplicates
+    uid = "848484"
+
+    def opp(title, url, deadline, summary):
+        return OpportunityData(title=title, type="competition", deadline_raw=deadline, deadline_parsed=deadline,
+                               eligibility_requirements=None, eligible_countries=[], education_level=[],
+                               eligible_fields=["AI"], benefits=["48 mln so'm prize pool"], funding_details=None,
+                               country="Uzbekistan", apply_url=url, application_fee="free", summary=summary,
+                               is_opportunity=True, original_language="en")
+
+    en = opp("Zero to One AI Hackathon", "https://si-hackathon.uz", "2026-12-14", "AI hackathon in Tashkent, Dec 18-20.")
+    en_id = await db.store_opportunity(en, "dup seed EN", "@HubChan")
+    await db.claim_notification(en_id, uid, None, "live", "@HubChan", 1)
+
+    uz = opp("SI Hackathon", "https://www.si-hackathon.uz/", None, "Agentik hackathon, 48 mln so'm.")
+    uz_id = await db.store_opportunity(uz, "dup seed UZ", "@HubChan")
+    uz_dict = uz.model_dump(mode="json")
+    judge = AsyncMock(return_value=None)
+    with patch("duplicates._judge", judge):
+        check("same official link (www/trailing slash ignored), deadline missing in the repost -> twin, no LLM call",
+              await duplicates.notified_twin(uz_id, uz_dict, uid) == en_id and judge.await_count == 0)
+        check("another user was never notified about it -> not a twin for them",
+              await duplicates.notified_twin(uz_id, uz_dict, "999999") is None)
+        moved = {**uz_dict, "deadline_parsed": "2026-12-20"}
+        check("same link but a different deadline (an extension) -> not a twin",
+              await duplicates.notified_twin(uz_id, moved, uid) is None)
+    check("social / Telegram / aggregator links never count as the same link",
+          duplicates.normalise_url("https://t.me/foundershub") is None
+          and duplicates.normalise_url("https://edugrants.uz/x") is None
+          and duplicates.normalise_url("https://WWW.Si-Hackathon.uz/apply/") == "si-hackathon.uz/apply")
+
+    no_link = {**uz_dict, "apply_url": "https://t.me/foundershub"}
+
+    def vectors(sim):  # unit vectors with the given cosine similarity between uz_id and en_id
+        return {uz_id: array("f", [1.0, 0.0]).tobytes(),
+                en_id: array("f", [sim, (1 - sim * sim) ** 0.5]).tobytes()}
+
+    with patch("duplicates.ensure_embeddings", AsyncMock()), \
+            patch("db.load_embeddings", AsyncMock(return_value=vectors(0.86))):
+        judge = AsyncMock(return_value=en_id)
+        with patch("duplicates._judge", judge):
+            check("no shared link: close candidates go to the LLM judge, which says same -> twin",
+                  await duplicates.notified_twin(uz_id, no_link, uid) == en_id
+                  and [c["id"] for c in judge.await_args.args[1]] == [en_id])
+        with patch("duplicates._judge", AsyncMock(return_value=None)):
+            check("judge says different -> not a twin", await duplicates.notified_twin(uz_id, no_link, uid) is None)
+    with patch("duplicates.ensure_embeddings", AsyncMock()), \
+            patch("db.load_embeddings", AsyncMock(return_value=vectors(0.5))), patch("duplicates._judge", judge):
+        judge.reset_mock()
+        check("unrelated post (low similarity) -> not even judged",
+              await duplicates.notified_twin(uz_id, no_link, uid) is None and judge.await_count == 0)
+    with patch("duplicates.ensure_embeddings", AsyncMock(side_effect=RuntimeError("503"))):
+        check("embedding API down -> no twin (notify rather than lose a post)",
+              await duplicates.notified_twin(uz_id, no_link, uid) is None)
+
+    # monitor: a repost is not sent; a post that moved a save always is
+    notify = AsyncMock()
+    mon = monitor.ChannelMonitor(1, "h", None, notify, threshold=60)
+    await db.add_channel(uid, "@HubChan")
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ai"], skills=[], languages=[], goals="x"))
+    result = {"opportunity_id": uz_id, "match_result_id": None, "opportunity": uz_dict, "extends_saved": None,
+              "match": {"relevance_score": 85, "eligibility": "eligible", "fit_score": 85}}
+    with patch("monitor.process_post", AsyncMock(return_value=result)), \
+            patch("monitor.notified_twin", AsyncMock(return_value=en_id)):
+        check("live repost of an already-notified opportunity -> not sent",
+              await mon.handle_post("@HubChan", 2, "SI Hackathon") == 0 and notify.await_count == 0)
+    with patch("monitor.process_post", AsyncMock(return_value={**result, "extends_saved": en_id})), \
+            patch("monitor.notified_twin", AsyncMock(return_value=en_id)) as twin:
+        check("a post that moved a save is always sent (no duplicate check)",
+              await mon.handle_post("@HubChan", 3, "SI Hackathon") == 1 and twin.await_count == 0)
+    await db.remove_channel(uid, "@HubChan")
+
+
+async def test_prefilter() -> None:
+    print("\n===== 16. Pre-filter: obvious non-opportunities skip the extraction call =====")
+    import pipeline
+    from prefilter import likely_opportunity
+    keep = ["Applications are open until December 14: https://si-hackathon.uz",
+            "Hoziroq ro‘yxatdan o‘ting! Sovrin jamg‘armasi 48 mln so‘m",
+            "Ариза топшириш муддати: 15 декабрь",
+            "Открыт приём заявок на стажировку в Яндексе",
+            "MIT Solve 👇 https://solve.mit.edu",  # no keyword, but an external link
+            "Stipendiya dasturi 2027"]
+    skip = ["Bugun ertalab yugurdim, 10 km. Kayfiyat zo'r!",
+            "Сегодня записал новое видео, ссылка в канале https://t.me/somechannel",
+            "Robot qo'lini yig'ishni tugatdik 🤖 https://instagram.com/p/xyz", ""]
+    check("opportunity words (en/uz Latin+Cyrillic/ru, curly apostrophes) or an external link -> kept",
+          all(likely_opportunity(t) for t in keep))
+    check("chatter with no opportunity words and only social/Telegram links -> skipped",
+          not any(likely_opportunity(t) for t in skip))
+
+    extract = AsyncMock()
+    with patch("pipeline.extract_opportunity", extract):
+        opp_id, opp = await pipeline.extract_or_reuse("Bugun ertalab yugurdim, 10 km.\nZo'r!", "@BlogChan")
+    check("skipped post: no Gemini call, stored as a non-opportunity titled by its first line",
+          extract.await_count == 0 and not opp.is_opportunity and opp.title == "Bugun ertalab yugurdim, 10 km."
+          and (await db.get_opportunity_by_id(opp_id))["is_opportunity"] is False)
+    check("matching rejects it in the hard filters (no LLM call)",
+          (await matcher.match_opportunity(opp, bot.UserProfile(location="Uzbekistan", age=19,
+            education_level="gap_year", fields_of_interest=["ml"], skills=[], languages=[], goals="x"),
+            web_check=False)).passed_hard_filters is False)
+
+
 async def main() -> None:
     await db.init_db()
     await test_start_flow()
@@ -1194,6 +1301,8 @@ async def main() -> None:
     await test_multi_tool_agent()
     await test_extract_once()
     await test_catch_up()
+    await test_duplicates()
+    await test_prefilter()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 
@@ -1203,6 +1312,8 @@ if __name__ == "__main__":
     os.close(fd)
     os.environ["DB_PATH"] = path
     try:
-        asyncio.run(main())
+        # the duplicate check calls Gemini (embeddings + judge): off for every test but its own
+        with patch("monitor.notified_twin", AsyncMock(return_value=None)):
+            asyncio.run(main())
     finally:
         os.remove(path)

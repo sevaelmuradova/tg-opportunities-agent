@@ -76,7 +76,8 @@ def _host(url: str) -> str:
     return (urlparse(url).hostname or "").lower().removeprefix("www.")
 
 
-def _useful(url: str) -> bool:
+def useful_link(url: str) -> bool:
+    """Not a social network / messenger / CDN link."""
     host = _host(url)
     return bool(host) and not any(s in host for s in SKIP_HOSTS)
 
@@ -89,7 +90,7 @@ async def candidate_urls(opp: OpportunityData, raw_text: str | None) -> list[str
     """The post's own links, with aggregator pages expanded into the outbound links they contain."""
     seeds = []
     for url in [opp.apply_url or "", *links_in(raw_text)]:
-        if url.startswith("http") and _useful(url) and url not in seeds:
+        if url.startswith("http") and useful_link(url) and url not in seeds:
             seeds.append(url)
     urls: list[str] = []
     async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=True,
@@ -104,7 +105,7 @@ async def candidate_urls(opp: OpportunityData, raw_text: str | None) -> list[str
                 logger.info("Couldn't fetch %s: %s", url, exc)
                 continue
             outbound = [u for u in dict.fromkeys(HREF_RE.findall(page))
-                        if _useful(u) and not any(_host(u).endswith(a) for a in AGGREGATORS)]
+                        if useful_link(u) and not any(_host(u).endswith(a) for a in AGGREGATORS)]
             urls += outbound[:MAX_PAGES - 1]
             urls.append(url)  # the aggregator's own text, as a fallback
     return list(dict.fromkeys(urls))[:MAX_PAGES]

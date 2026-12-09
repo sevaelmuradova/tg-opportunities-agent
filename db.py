@@ -879,3 +879,18 @@ async def mark_seen(channel_username: str, message_id: int) -> None:
             (channel_username, message_id),
         )
         await db.commit()
+
+
+async def recently_notified(user_id: str, days: int, exclude_id: int | None = None) -> list[dict]:
+    """Opportunities this user was notified about in the last `days` days, newest first
+    (duplicates.py compares a new post with them)."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT o.* FROM notifications n JOIN opportunities o ON o.id = n.opportunity_id
+            WHERE n.user_id = ? AND n.created_at >= datetime('now', ?) AND o.id != COALESCE(?, -1)
+            ORDER BY n.created_at DESC
+            """,
+            (user_id, f"-{int(days)} days", exclude_id),
+        ) as cur:
+            return [_row_to_dict(row) for row in await cur.fetchall()]

@@ -6,6 +6,7 @@ from db import (earlier_versions, get_feedback_examples, get_memories, get_oppor
 from extract import extract_opportunity
 from matcher import match_opportunity
 from models import OpportunityData
+from prefilter import likely_opportunity
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,17 @@ async def carry_over_save(opportunity_id: int, opportunity, user_id: str) -> int
     return None
 
 
+def skipped_post(text: str, source_channel: str | None) -> OpportunityData:
+    """What a pre-filtered post is stored as: a non-opportunity (matching rejects it in the hard
+    filters, no LLM call either). Stored so other subscribers and re-scans reuse it."""
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "(empty post)")[:80]
+    return OpportunityData(
+        title=first_line, type="other", deadline_raw=None, eligibility_requirements=None, eligible_countries=[],
+        education_level=[], eligible_fields=[], benefits=[], funding_details=None, country="unknown", apply_url=None,
+        application_fee=None, summary="Skipped by the pre-filter: no opportunity words or links.",
+        is_opportunity=False, original_language="other", source_channel=source_channel)
+
+
 async def extract_or_reuse(text: str, source_channel: str | None, post_date=None) -> tuple[int, OpportunityData]:
     """Layer 1 once per post: if this exact text was already extracted (another subscriber of the same
     channel, a re-scan, the same post in another channel), reuse the stored result instead of a new
@@ -32,6 +44,10 @@ async def extract_or_reuse(text: str, source_channel: str | None, post_date=None
     if (row := await get_opportunity_by_raw_text(text)) is not None:
         logger.debug("Reusing extraction of #%s", row["id"])
         return row["id"], OpportunityData.model_validate({k: row[k] for k in OpportunityData.model_fields if k in row})
+    if not likely_opportunity(text):  # obvious chatter: no Gemini call (prefilter.py)
+        logger.info("Pre-filter: skipped a post from %s (no opportunity words or links)", source_channel)
+        opportunity = skipped_post(text, source_channel)
+        return await store_opportunity(opportunity, text, source_channel), opportunity
     opportunity = await extract_opportunity(text, post_date)  # post_date: year-less dates resolve from it
     opportunity = opportunity.model_copy(update={"source_channel": source_channel})
     return await store_opportunity(opportunity, text, source_channel), opportunity
