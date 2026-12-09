@@ -8,7 +8,7 @@ import aiosqlite
 
 import db
 from models import OpportunityData
-from my_profile import MY_PROFILE
+from sample_profile import SAMPLE_PROFILE
 from pipeline import process_post
 
 USER = "seva"
@@ -58,8 +58,8 @@ def next_occurrence(month: int, day: int) -> date:
 async def main() -> None:
     print("\n===== 1. init fresh DB =====")
     await db.init_db()
-    await db.store_user_profile(USER, MY_PROFILE)
-    check("profile round-trips", await db.get_user_profile(USER) == MY_PROFILE)
+    await db.store_user_profile(USER, SAMPLE_PROFILE)
+    check("profile round-trips", await db.get_user_profile(USER) == SAMPLE_PROFILE)
     check("unknown user has no profile", await db.get_user_profile("nobody") is None)
 
     print("\n===== 2. process post through the full pipeline =====")

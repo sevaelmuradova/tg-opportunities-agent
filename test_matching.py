@@ -4,7 +4,7 @@ from datetime import date
 
 from matcher import hard_filter, match_opportunity, user_country
 from models import MatchResult, OpportunityData
-from my_profile import MY_PROFILE
+from sample_profile import SAMPLE_PROFILE
 
 
 def make_opp(**overrides) -> OpportunityData:
@@ -118,7 +118,7 @@ OXFORD = make_opp(
     summary="The Oxford Essay Prize 14-18 yoshdagi o'quvchilarni esse yozishga chorlaydi. Onlayn, barcha davlatlar uchun ochiq.",
 )
 # A profile clearly about essays, so the fit is high and the official-page check runs.
-ESSAY_PROFILE = MY_PROFILE.model_copy(update={"fields_of_interest": ["essay writing", "philosophy", "humanities"],
+ESSAY_PROFILE = SAMPLE_PROFILE.model_copy(update={"fields_of_interest": ["essay writing", "philosophy", "humanities"],
                                               "skills": ["academic writing"], "goals": "Win essay competitions."})
 
 # (name, opportunity, checks: list of (description, predicate on MatchResult))
@@ -170,7 +170,7 @@ CASES = [
 def per_user_filter_checks() -> list[tuple[str, bool]]:
     """Offline (no API): hard filters use the user's own location and education level."""
     def fails(opp, **profile) -> list[str]:
-        return [f.split(":")[0] for f in hard_filter(opp, MY_PROFILE.model_copy(update=profile))]
+        return [f.split(":")[0] for f in hard_filter(opp, SAMPLE_PROFILE.model_copy(update=profile))]
 
     kz_only = make_opp(eligible_countries=["Kazakhstan"])
     eu_only = make_opp(eligible_countries=["EU citizens"])
@@ -213,7 +213,7 @@ async def main() -> None:
         print(f"  {'PASS' if ok else 'FAIL'}  {description}")
     for name, opp, checks in CASES:  # sequential: gentler on the free-tier rate limit
         # web_check off: these cases test the post-based judgment (their links are placeholders)
-        result: MatchResult = await match_opportunity(opp, MY_PROFILE, web_check=False)
+        result: MatchResult = await match_opportunity(opp, SAMPLE_PROFILE, web_check=False)
         print(f"\n===== {name} =====")
         print(result.model_dump_json(indent=2))
         for description, check in checks:
@@ -234,8 +234,8 @@ async def main() -> None:
         print(f"  {'PASS' if ok else 'FAIL'}  {description}")
 
     print("\n===== 7. learning from feedback (same post, with vs without) =====")
-    plain = await match_opportunity(ROBOTICS_CAMP, MY_PROFILE, web_check=False)
-    with_feedback = await match_opportunity(ROBOTICS_CAMP, MY_PROFILE, ROBOTICS_DISMISSALS, web_check=False)
+    plain = await match_opportunity(ROBOTICS_CAMP, SAMPLE_PROFILE, web_check=False)
+    with_feedback = await match_opportunity(ROBOTICS_CAMP, SAMPLE_PROFILE, ROBOTICS_DISMISSALS, web_check=False)
     print(f"  score without feedback: {plain.relevance_score}, after 2 'not my field' robotics dismissals: "
           f"{with_feedback.relevance_score}\n  explanation: {with_feedback.match_explanation}")
     ok = (with_feedback.fit_score or 0) < (plain.fit_score or 0)

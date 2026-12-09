@@ -3,7 +3,7 @@ import asyncio
 
 from extract import extract_opportunity
 from matcher import match_opportunity
-from my_profile import MY_PROFILE
+from sample_profile import SAMPLE_PROFILE
 
 # Paste the Telegram post between the triple quotes.
 # Linked words lose their URL when copied - add it by hand, e.g. "Havola (https://...)".
@@ -35,7 +35,7 @@ async def main() -> None:
     print("===== OpportunityData (Layer 1) =====")
     print(opportunity.model_dump_json(indent=2))
 
-    match = await match_opportunity(opportunity, MY_PROFILE)
+    match = await match_opportunity(opportunity, SAMPLE_PROFILE)
     print("\n===== MatchResult (Layer 2) =====")
     print(match.model_dump_json(indent=2))
 

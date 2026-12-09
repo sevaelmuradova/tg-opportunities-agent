@@ -8,7 +8,7 @@ from datetime import date, timedelta
 import db
 from agent import run_agent
 from models import MatchResult, OpportunityData
-from my_profile import MY_PROFILE
+from sample_profile import SAMPLE_PROFILE
 
 USER = "seva"
 TODAY = date.today()
@@ -149,7 +149,7 @@ CASES = [
          and any("8" in i and "ielts" in i.lower() for i in v) and {"uzbek", "russian"} <= {i.lower() for i in v}),
         ("skills: IELTS removed, real skills kept",
          lambda t: (v := t.result["profile_now"]["skills"]) and "IELTS 8" not in v and "Python" in v),
-        ("reply invents no skills", lambda t: not any(w in t.response for w in ("SQL", "Data Analysis"))),
+        ("reply invents no skills", lambda t: not any(w in t.response for w in ("Excel", "Data Analysis", "Java"))),
     ]),
     ("remind me about #2 on Friday", [
         ENGLISH,
@@ -208,7 +208,7 @@ CASES = [
          lambda t: notes_saved(t) >= 2 and any(c["tool"] == "update_profile" for c in t.calls)),
         ("goals extended, old goal kept", lambda t: (g := next(c for c in t.calls if c["tool"] == "update_profile")
                                                      ["result"].get("profile_now", {}).get("goals", "")).lower().count("fully funded")
-         and MY_PROFILE.goals[:30].lower() in g.lower()),
+         and SAMPLE_PROFILE.goals[:30].lower() in g.lower()),
         ("reply doesn't say a part was NOT done", lambda t: "not done" not in t.response.lower()),
     ]),
     ("find ML internships and save the best one", [  # multi-step: search, then save from the RESULTS
@@ -229,8 +229,8 @@ async def main() -> None:
     await db.init_db()
     # The emoji reproduces a real bug: Telegram turned "IELTS 8)" into "IELTS 😍" during /start.
     # Reproduces a real case: "IELTS 8)" became an emoji in /start, and "IELTS 8" landed in skills.
-    await db.store_user_profile(USER, MY_PROFILE.model_copy(update={
-        "languages": ["Uzbek", "Russian", "English (IELTS 😍"], "skills": [*MY_PROFILE.skills, "IELTS 8"]}))
+    await db.store_user_profile(USER, SAMPLE_PROFILE.model_copy(update={
+        "languages": ["Uzbek", "Russian", "English (IELTS 😍"], "skills": [*SAMPLE_PROFILE.skills, "IELTS 8"]}))
     for opportunity, match in SEED:
         channel = "@Abror1600" if opportunity.title.startswith("NLP") else "@EduGrandsUz"
         opp_id = await db.store_opportunity(opportunity, f"seed: {opportunity.title}", channel)

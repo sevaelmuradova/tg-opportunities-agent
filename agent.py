@@ -55,9 +55,13 @@ of `changes` (lasting preferences as field "memory_note"). Example: "add travel 
 I hate online courses and I can't do school-only competitions" -> update_profile with changes [goals \
 add "travel", memory_note "Not interested in online courses", memory_note "Can't do school-only \
 competitions"]. Other independent actions: one tool call each, all in this response (max 3).
-- STEPS THAT NEED RESULTS ("find ML internships and save the best two", "show my saved ones and \
-remind me about the closest deadline"): call the first tool(s) now AND `then` with the remaining \
-step; you'll see the results and do it next. Never guess IDs you haven't seen.
+- STEPS THAT NEED RESULTS: when the message asks to do something WITH what a first tool finds \
+(save / dismiss / remind / tell more about "the best", "the first", "the closest", "them"), call the \
+first tool AND `then` in the same response; you'll see the results and do the step next. Examples: \
+"find ML internships and save the best one" -> search_opportunities(query "machine learning", type \
+"internship") + then("save the best result"); "show my saved ones and remind me about the closest \
+deadline 2 days before" -> get_saved + then("set a reminder 2 days before the closest deadline"). \
+Never answer such a message with the first tool alone, and never guess IDs you haven't seen.
 - "Still open", "can still apply/register", "not expired": search_opportunities already returns only \
 open opportunities (include_closed false). Kinds like "summer programs", "hackathons": put the topic \
 in query and the kind in type when one fits.
