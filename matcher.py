@@ -208,6 +208,25 @@ _ENROLLMENT_PROOF = (
 
 
 NOT_ENROLLED_LEVELS = {"high_school", "gap_year", "working"}
+NO_DEGREE_LEVELS = {"high_school", "gap_year"}  # can't hold a completed university degree yet
+# A COMPLETED degree (or a degree-level programme) is required: unlike "for university students",
+# no official page will turn that into "gap-year students welcome".
+_DEGREE_REQUIRED = re.compile(
+    r"bachelor'?s?\s+(degree|diploma)|(degree|diploma)\s+holders?|holds?\s+an?\s+(bachelor|master|undergraduate|university)"
+    r"|master'?s?\s+degree|ph\.?\s?d\.?\s+(holders?|candidates?|students?|degree)|doctoral|postdoc"
+    r"|graduates?\s+(of|with)\s+an?\s+(bachelor|university|undergraduate)|completed\s+(a\s+)?(bachelor|university|undergraduate)"
+    r"|bakalavr\s+(diplomi|darajasi)|magistr(lik)?\s+(diplomi|darajasi)|диплом\w*\s+бакалавр|степен\w*\s+(бакалавр|магистр)"
+    r"|высшее\s+образование|oliy\s+ma'lumot",
+    re.I,
+)
+
+
+def requires_degree(opp: OpportunityData) -> bool:
+    """The post asks for a completed university degree, or the programme itself is master's/PhD level."""
+    levels = set(opp.education_level)
+    if levels and levels <= {"masters", "phd"}:
+        return True
+    return bool(_DEGREE_REQUIRED.search(opp.eligibility_requirements or ""))
 
 
 def education_key(level: str) -> str:
@@ -316,13 +335,17 @@ NOT_ELIGIBLE_CAP = 20   # can't apply -> never notified, never in default search
 EMAIL_HINT = "Check the official rules or email the organisers to confirm eligibility."
 
 
-def post_verdict(score: "LLMScore", profile: UserProfile) -> tuple[str, str]:
+def post_verdict(score: "LLMScore", profile: UserProfile, opp: OpportunityData | None = None) -> tuple[str, str]:
     """The post-based eligibility, with one deterministic correction: for someone not enrolled
     (gap year, school, working), "not eligible" because of education level is only a guess from the
     post ("undergraduates", "students"): many such programs accept them. That becomes "unclear", so
-    only the official page (or an email) can rule them out. Age/nationality exclusions stay."""
+    only the official page (or an email) can rule them out. Age/nationality exclusions stay, and so
+    does a required COMPLETED degree for someone who can't have one yet (school / gap year)."""
+    level = education_key(profile.education_level)
+    if opp is not None and level in NO_DEGREE_LEVELS and requires_degree(opp):
+        return score.eligibility, score.eligibility_reason
     if (score.eligibility == "not_eligible" and score.eligibility_rule == "education"
-            and education_key(profile.education_level) in NOT_ENROLLED_LEVELS):
+            and level in NOT_ENROLLED_LEVELS):
         return "unclear", f"{score.eligibility_reason} The post may not cover people in your situation."
     return score.eligibility, score.eligibility_reason
 
@@ -402,7 +425,7 @@ async def match_opportunity(opp: OpportunityData, profile: UserProfile, feedback
         )
 
     score = await llm_score(opp, profile, feedback, notes)
-    (verdict, reason), source, quote = post_verdict(score, profile), None, None
+    (verdict, reason), source, quote = post_verdict(score, profile, opp), None, None
     # Every post that fits gets its official page read, "eligible" ones too: "nothing in the post excludes
     # you" isn't verified (eval: CaCTuS said "open to international students"; the page required
     # enrolment). A page that says nothing never downgrades: eligible stays eligible.

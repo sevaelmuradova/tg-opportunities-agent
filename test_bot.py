@@ -720,6 +720,24 @@ async def test_eligibility() -> None:
           matcher.post_verdict(judged("not_eligible", "education"), gap)[0] == "unclear")
     check("gap year + 'not eligible' by AGE -> stays not eligible",
           matcher.post_verdict(judged("not_eligible", "age"), gap)[0] == "not_eligible")
+    def post(requirements, levels=()):
+        return OpportunityData(title="x", type="scholarship", deadline_raw=None, eligibility_requirements=requirements,
+                               eligible_countries=[], education_level=list(levels), eligible_fields=[], benefits=[],
+                               funding_details=None, country="online", apply_url=None, application_fee=None,
+                               summary="x", is_opportunity=True, original_language="en")
+    check("'for undergraduate students' (student status) -> still softened to unclear for gap year",
+          matcher.post_verdict(judged("not_eligible", "education"), gap, post("Currently enrolled undergraduates"))[0]
+          == "unclear")
+    check("a COMPLETED degree required (en/uz/ru) -> stays not eligible for gap year and high school",
+          all(matcher.post_verdict(judged("not_eligible", "education"), p_, post(r))[0] == "not_eligible"
+              for r in ("Bachelor's degree and 2 years of work experience", "PhD holders or candidates",
+                        "Bakalavr diplomi talab qilinadi", "Требуется диплом бакалавра")
+              for p_ in (gap, gap.model_copy(update={"education_level": "high school", "age": 16}))))
+    check("a master's/PhD-level programme -> stays not eligible for gap year",
+          matcher.post_verdict(judged("not_eligible", "education"), gap, post(None, ["masters", "phd"]))[0] == "not_eligible")
+    check("working person + degree required -> still unclear (they may hold one)",
+          matcher.post_verdict(judged("not_eligible", "education"), gap.model_copy(update={"education_level": "working"}),
+                               post("Bachelor's degree required"))[0] == "unclear")
     check("undergraduate + 'not eligible' by education -> stays not eligible",
           matcher.post_verdict(judged("not_eligible", "education"), gap.model_copy(update={"education_level": "masters"}))[0]
           == "not_eligible")
