@@ -1,0 +1,23 @@
+# systemd service: starts tg-agent on boot, restarts it if it crashes.
+# Install: sudo cp deploy/tg-agent.service /etc/systemd/system/ && sudo systemctl enable --now tg-agent
+[Unit]
+Description=tg-agent Telegram opportunity bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tgbot
+WorkingDirectory=/home/tgbot/tg-agent
+ExecStart=/home/tgbot/tg-agent/.venv/bin/python main.py
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+# Hardening: the bot can only write inside its own folder.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/tgbot/tg-agent
+
+[Install]
+WantedBy=multi-user.target
