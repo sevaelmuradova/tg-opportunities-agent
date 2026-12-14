@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 import db
 import matcher
+import pause
 import semantic
 from models import UserProfile
 
@@ -216,6 +217,9 @@ async def update_profile(user_id: str, changes: list[dict] | None = None, field:
     for change in changes:
         f, m = change.get("field"), change.get("mode") or "add"
         v = str(change.get("value") or "").strip()
+        if f == MEMORY_NOTE and m == "remove":  # "forget that note": by [ID] or by its text, never a new note
+            results.append({"field": f, "mode": m, **await _forget_note(user_id, v)})
+            continue
         if f == MEMORY_NOTE:  # a lasting preference sent along with profile edits ("...and remember Y")
             saved = await remember(user_id, v)
             results.append({"field": f, "ok": "error" not in saved, **saved})
@@ -325,6 +329,23 @@ async def remember(user_id: str, note: str) -> dict:
     return {"ok": True, "memory_id": memory_id, "note": note, "total_notes": len(existing) + 1}
 
 
+async def _forget_note(user_id: str, value: str) -> dict:
+    """update_profile(memory_note, mode remove): the note whose [ID] is `value` ("12", "#12", "[12]"),
+    else the one note whose text matches (exactly, or as the only note containing it). Never adds one."""
+    notes = await db.get_memories(user_id)
+    key = value.strip().strip("[]#").strip()
+    match = [n for n in notes if key.isdigit() and n["id"] == int(key)]
+    if not match:
+        lowered = " ".join(value.lower().split())
+        match = [n for n in notes if n["text"].lower() == lowered] or \
+                [n for n in notes if lowered and lowered in n["text"].lower()]
+    if len(match) != 1:
+        return {"ok": False, "error": f"No single memory note matches '{value}'; nothing was removed",
+                "notes": [{"memory_id": n["id"], "note": n["text"]} for n in notes]}
+    await db.delete_memory(user_id, match[0]["id"])
+    return {"ok": True, "forgotten_memory_id": match[0]["id"], "forgotten_note": match[0]["text"]}
+
+
 async def forget(user_id: str, memory_id: int) -> dict:
     """Delete one memory note by its ID (the IDs are in the system prompt and in /memory)."""
     if await db.delete_memory(user_id, int(memory_id)):
@@ -361,6 +382,28 @@ async def set_digest(user_id: str, enabled: bool | None = None, day: str | None 
     return {"ok": True, "digest": _digest_brief(settings)}
 
 
+async def pause_notifications(user_id: str, paused: bool = True, until: str | None = None) -> dict:
+    """Stop (or restart) everything the bot sends by itself. until = ISO day the pause ends by itself."""
+    today = date.today()
+    if not paused:
+        resumed = await pause.resume(user_id, today)
+        return {"ok": True, "paused": False, "was_paused": resumed["was_paused"],
+                "missed_while_paused": resumed["missed"], "more_missed": resumed["more"]}
+    end = None
+    if until:
+        try:
+            end = date.fromisoformat(str(until).strip())
+        except ValueError:
+            return {"error": f"'{until}' is not a date; expected YYYY-MM-DD"}
+        if end <= today:
+            return {"error": f"{end} is not in the future (today is {today})"}
+    await db.set_pause(user_id, end)
+    return {"ok": True, "paused": True, "until": end.isoformat() if end else None,
+            "what_stops": "new-post notifications, deadline alerts, reminders and the weekly digest",
+            "note": "Channels are still read, so nothing is lost: matches found meanwhile are listed in one "
+                    "message when notifications resume (say 'resume notifications' or /resume)."}
+
+
 TOOLS = {
     "search_opportunities": search_opportunities,
     "get_saved": get_saved,
@@ -377,4 +420,5 @@ TOOLS = {
     "remember": remember,
     "forget": forget,
     "set_digest": set_digest,
+    "pause_notifications": pause_notifications,
 }

@@ -93,6 +93,7 @@ Telegram language). You can also ask "why didn't I get #53?" to see how a post w
 - `/deadlines [days]`: saved opportunities due soon (default 7 days)
 - `/reminders`: reminders you scheduled, with Cancel buttons
 - `/digest`: your weekly digest right now (it also arrives automatically every Sunday morning; say "send the digest on Fridays" or "turn off the weekly digest" to change that)
+- `/pause` / `/resume`: stop everything the bot sends by itself for a while (or say "don't send anything until Monday"); channels are still read, and what matched meanwhile is listed when you resume
 - `/memory`: what the bot remembers about you, with Forget buttons. After about 20 Save/Dismiss presses it also adds weekly "Learned: …" notes from your choices; forget one and it won't come back
 - `/cancel`: stop the profile setup
 - Anything else is a message to the agent, for example "add Python to my skills" or

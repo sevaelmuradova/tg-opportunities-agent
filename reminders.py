@@ -4,7 +4,8 @@
    are left, and on the day itself. Each milestone is sent once (db.claim_deadline_alert). If the bot
    was offline on a milestone day, the alert for the nearest milestone still goes out (e.g. "5 days left").
 2. Custom reminders ("remind me about #26 on Friday"), created by the agent's set_reminder tool.
-3. The weekly digest (digest.py) and the weekly learning update (learning.py), in the same loop.
+3. The weekly digest (digest.py), the weekly learning update (learning.py) and pauses ending
+   (pause.py), in the same loop. Paused users get none of these until they resume.
 
 run_forever() checks every CHECK_MINUTES, but sends only from REMINDER_HOUR (local time) onwards, so
 nothing arrives at night; after a restart, anything due today is sent at the next check.
@@ -101,6 +102,8 @@ async def send_deadline_alerts(bot, today: date, now: datetime | None = None) ->
             continue
         if now - datetime.fromisoformat(opp["saved_at"]) < JUST_SAVED:
             continue
+        if await db.is_paused(opp["user_id"], today):  # pause.py: resumes with the nearest milestone
+            continue
         reminder_id = await db.claim_deadline_alert(opp["user_id"], opp["id"], opp["deadline_parsed"], m)
         if reminder_id is None:  # this milestone was already sent
             continue
@@ -114,6 +117,8 @@ async def send_deadline_alerts(bot, today: date, now: datetime | None = None) ->
 async def send_custom_reminders(bot, today: date) -> int:
     sent = 0
     for rem in await db.due_reminders(today):
+        if await db.is_paused(rem["user_id"], today):  # pause.py: stays due, sent after the resume
+            continue
         if not await db.claim_reminder(rem["id"]):
             continue
         markup = reminder_keyboard(rem["opportunity_id"]) if rem.get("opportunity_id") else None
@@ -139,7 +144,13 @@ async def run_forever(bot, threshold: int = 60) -> None:
     """Started by main.py as a background task in the same event loop as the bot and monitor."""
     import digest  # (digest.py imports this module)
     import learning
+    import pause
     while True:
+        if datetime.now().hour >= REMINDER_HOUR:  # "pause until Monday": ends by itself, in the morning
+            try:
+                await pause.resume_ended(bot, _deliver)
+            except Exception:
+                logger.exception("Ending pauses failed")
         try:
             await check_once(bot)
         except Exception:  # a DB/Telegram hiccup must not kill the loop

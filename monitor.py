@@ -22,6 +22,7 @@ import tools
 from bot import send_notification  # bot.py never imports monitor.py, so no import cycle
 from duplicates import notified_twin
 import learning
+import pause
 from matcher import should_notify
 from pipeline import process_post
 
@@ -180,6 +181,8 @@ async def _backfill(client, channel: str, user_id: str, bot, days: int, threshol
         if await is_repost(result, user_id):
             already_seen += 1
             continue
+        if await pause.hold_if_paused(result, user_id, "backfill", channel, message.id):
+            continue  # listed when the user resumes
         if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
                                            "backfill", channel, message.id):
             already_seen += 1  # notified before (earlier backfill, live post, or a repost)
@@ -302,6 +305,8 @@ class ChannelMonitor:
                 result = {**result, "explore": True}  # bandit: a borderline post, sent to learn from the answer
             if await is_repost(result, user_id):
                 continue
+            if await pause.hold_if_paused(result, user_id, source, channel, message_id):
+                continue  # "stop sending for now": listed when the user resumes
             if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
                                                source, channel, message_id, explore=bool(result.get("explore"))):
                 continue  # already notified (same post, a repost in another channel, or a backfill)

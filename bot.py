@@ -1,6 +1,7 @@
 """Layer 5, Part B: bot interface (python-telegram-bot v21+, async).
 
-Commands: /start (profile setup), /channels, /saved, /deadlines, /reminders, /digest, /memory, /cancel, /help.
+Commands: /start (profile setup), /channels, /saved, /deadlines, /reminders, /digest, /pause, /resume, /memory, /cancel,
+/help.
 Plain text -> agent.handle_message(). @channel or t.me link -> add a monitored channel.
 send_notification() is called by the monitor for relevant new posts.
 
@@ -23,6 +24,7 @@ from telegram.ext import (
 from telegram.request import HTTPXRequest
 
 import db
+import pause
 import tools
 from agent import handle_message
 from models import UserProfile
@@ -168,7 +170,11 @@ def format_score(result: dict) -> str:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not _allowed(update, context):
-        await update.message.reply_text("Sorry, this is a private bot.")
+        # Tell them their own id (harmless: it's theirs) so they can send it to the owner to be added.
+        logger.info("Not allowed: Telegram id %s tried /start", update.effective_user.id)
+        await update.message.reply_text(
+            f"Sorry, this is a private bot. Your Telegram ID is {update.effective_user.id}: "
+            "send it to the bot's owner if you'd like access.")
         return ConversationHandler.END
     context.user_data["profile"] = {}
     keyboard = [["high school", "gap year"], ["undergraduate", "masters"], ["phd", "working"]]
@@ -475,10 +481,11 @@ async def _memory_view(user_id: str) -> tuple[str, InlineKeyboardMarkup | None]:
     if not notes:
         return ("I don't remember anything about you yet (besides your /start profile).\n\nTell me things "
                 "like \"remember that I prefer online programs\" or \"I already applied to Livops\"."), None
-    lines = [f"{i}. {m['text']}" for i, m in enumerate(notes, 1)]
-    rows = [[InlineKeyboardButton(f"✕ Forget {i}", callback_data=f"rmmem:{m['id']}")] for i, m in enumerate(notes, 1)]
+    # The note's real ID (not 1, 2, 3...): the agent knows notes by ID, so "forget note 12" means this one.
+    lines = [f"[{m['id']}] {m['text']}" for m in notes]
+    rows = [[InlineKeyboardButton(f"✕ Forget [{m['id']}]", callback_data=f"rmmem:{m['id']}")] for m in notes]
     return ("What I remember about you (used for answers and for scoring new posts):\n\n" + "\n".join(lines)
-            + "\n\nTap a button to forget a note."), InlineKeyboardMarkup(rows)
+            + '\n\nTap a button, or say e.g. "forget note ' + str(notes[0]["id"]) + '".'), InlineKeyboardMarkup(rows)
 
 
 async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -506,16 +513,48 @@ async def digest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                                     disable_web_page_preview=True)
 
 
+async def pause_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Stop everything the bot sends on its own until /resume (pause.py)."""
+    if not _allowed(update, context):
+        return
+    await db.set_pause(_uid(update))
+    await update.message.reply_text(
+        "⏸ Paused: no notifications, deadline alerts, reminders or digest until you send /resume. "
+        "I keep reading your channels, so nothing is lost: I'll list what matched when you resume.")
+
+
+async def resume_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _allowed(update, context):
+        return
+    today = date.today()
+    resumed = await pause.resume(_uid(update), today)
+    head = "▶️ Notifications are back on." if resumed["was_paused"] else "▶️ Notifications weren't paused."
+    await update.message.reply_text(to_html(head + "\n\n" + pause.missed_text(resumed, today)),
+                                    parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/start - set up your profile\n/channels - channels I monitor for you\n/saved - your saved "
         "opportunities\n/deadlines [days] - upcoming deadlines (default 7)\n/reminders - scheduled reminders"
-        "\n/digest - your weekly digest, now\n/memory - what I remember about you\n\nOr just write to me in Uzbek, Russian or English, e.g. "
+        "\n/digest - your weekly digest, now\n/pause, /resume - stop / restart my messages\n/memory - what I remember about you\n\nOr just write to me in Uzbek, Russian or English, e.g. "
         "\"remind me about #26 on Friday\"."
     )
 
 
 # ---------------------------------------------------------------- free text -> agent
+
+
+def replied_text(message) -> str | None:
+    """The text of the message this one replies to (Telegram's Reply), for the agent; None if not a reply."""
+    replied = getattr(message, "reply_to_message", None)
+    if replied is None:
+        return None
+    text = replied.text or replied.caption
+    if not text:
+        return None
+    who = "the bot" if getattr(replied.from_user, "is_bot", False) else "the user"
+    return f"(from {who}) {text}"
 
 
 async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -526,7 +565,7 @@ async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
     try:
-        reply = await handle_message(_uid(update), message.text)
+        reply = await handle_message(_uid(update), message.text, replied_text(message))
     except Exception:
         logger.exception("Agent failed")
         reply = "Sorry, something went wrong (the AI service may be busy). Please try again in a minute."
@@ -618,19 +657,23 @@ async def send_notification(bot, user_id: str, post_text: str, post_entities: li
 
 # The menu Telegram shows when the user types "/". Telegram picks the description list matching the
 # user's app language (language_code); None = the default for every other language.
-COMMANDS = ("start", "channels", "saved", "deadlines", "reminders", "digest", "memory", "help", "cancel")
+COMMANDS = ("start", "channels", "saved", "deadlines", "reminders", "digest", "pause", "resume", "memory", "help",
+            "cancel")
 COMMAND_DESCRIPTIONS = {
     None: ("Set up or redo your profile", "Channels I monitor for you (add / remove)",
            "Your saved opportunities", "Saved deadlines coming up (e.g. /deadlines 30)",
-           "Your scheduled reminders", "Your weekly digest, now", "What I remember about you", "How to use this bot",
+           "Your scheduled reminders", "Your weekly digest, now",
+           "Stop my messages for now", "Start my messages again", "What I remember about you", "How to use this bot",
            "Stop the profile setup"),
     "uz": ("Profilni sozlash yoki qayta to'ldirish", "Kuzatiladigan kanallar (qo'shish / o'chirish)",
            "Saqlangan imkoniyatlar", "Yaqinlashayotgan dedlaynlar (masalan /deadlines 30)",
-           "Rejalashtirilgan eslatmalar", "Haftalik dayjest, hozir", "Siz haqingizda nimalarni eslab qolganim", "Botdan foydalanish",
+           "Rejalashtirilgan eslatmalar", "Haftalik dayjest, hozir",
+           "Xabarlarni vaqtincha to'xtatish", "Xabarlarni qayta yoqish", "Siz haqingizda nimalarni eslab qolganim", "Botdan foydalanish",
            "Profil sozlashni to'xtatish"),
     "ru": ("Настроить или заново заполнить профиль", "Каналы, которые я отслеживаю (добавить / удалить)",
            "Сохранённые возможности", "Ближайшие дедлайны (например /deadlines 30)",
-           "Запланированные напоминания", "Еженедельная сводка сейчас", "Что я о вас помню", "Как пользоваться ботом",
+           "Запланированные напоминания", "Еженедельная сводка сейчас",
+           "Приостановить сообщения", "Снова присылать сообщения", "Что я о вас помню", "Как пользоваться ботом",
            "Остановить настройку профиля"),
 }
 
@@ -699,6 +742,8 @@ def build_application(token: str, allowed_users: set[int] | None = None) -> Appl
     app.add_handler(CommandHandler("deadlines", deadlines_cmd))
     app.add_handler(CommandHandler("reminders", reminders_cmd))
     app.add_handler(CommandHandler("digest", digest_cmd))
+    app.add_handler(CommandHandler("pause", pause_cmd))
+    app.add_handler(CommandHandler("resume", resume_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(MessageHandler(ADD_CHANNEL & text_only, add_channel_msg))

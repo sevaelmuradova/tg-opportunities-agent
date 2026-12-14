@@ -202,6 +202,26 @@ CREATE TABLE IF NOT EXISTS monitored_channels (
     added_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (user_id, channel_username)
 );
+
+-- "Stop sending for now" (pause.py): while a user has a row here, nothing automatic is sent to them.
+-- until = the day it ends by itself (NULL = until they resume). Posts are still processed; matches
+-- found meanwhile wait in held_notifications and are listed in one message when the pause ends.
+CREATE TABLE IF NOT EXISTS notification_pause (
+    user_id TEXT PRIMARY KEY,
+    since   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    until   DATE
+);
+
+CREATE TABLE IF NOT EXISTS held_notifications (
+    user_id          TEXT,
+    opportunity_id   INTEGER REFERENCES opportunities(id),
+    match_result_id  INTEGER,
+    source           TEXT,
+    channel_username TEXT,
+    message_id       INTEGER,
+    held_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, opportunity_id)
+);
 """
 
 # Opportunities whose MOST RECENT action by this user is 'saved'
@@ -1096,3 +1116,77 @@ async def explored_today(user_id: str) -> bool:
             (user_id,),
         ) as cur:
             return await cur.fetchone() is not None
+
+
+# ---------------------------------------------------------------- notification pause (pause.py)
+
+
+async def set_pause(user_id: str, until: date | None = None) -> None:
+    """Pause (or change the end of an existing pause; `since` stays the original start)."""
+    async with _connect() as db:
+        await db.execute(
+            "INSERT INTO notification_pause (user_id, until) VALUES (?, ?) "
+            "ON CONFLICT (user_id) DO UPDATE SET until = excluded.until",
+            (user_id, until.isoformat() if until else None),
+        )
+        await db.commit()
+
+
+async def get_pause(user_id: str) -> dict | None:
+    async with _connect() as db:
+        async with db.execute("SELECT * FROM notification_pause WHERE user_id = ?", (user_id,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def is_paused(user_id: str, today: date) -> bool:
+    """Paused now: a pause row whose end day (if any) hasn't come yet."""
+    pause = await get_pause(user_id)
+    return pause is not None and (pause["until"] is None or today.isoformat() < str(pause["until"]))
+
+
+async def clear_pause(user_id: str) -> bool:
+    """End the pause. False = there was none."""
+    async with _connect() as db:
+        cur = await db.execute("DELETE FROM notification_pause WHERE user_id = ?", (user_id,))
+        await db.commit()
+        return cur.rowcount == 1
+
+
+async def ended_pauses(today: date) -> list[str]:
+    """Users whose pause reached its end day (resumed automatically by pause.resume_ended)."""
+    async with _connect() as db:
+        async with db.execute("SELECT user_id FROM notification_pause WHERE until IS NOT NULL AND until <= ?",
+                              (today.isoformat(),)) as cur:
+            return [row["user_id"] for row in await cur.fetchall()]
+
+
+async def hold_notification(opportunity_id: int, user_id: str, match_result_id: int | None, source: str,
+                            channel_username: str | None = None, message_id: int | None = None) -> None:
+    async with _connect() as db:
+        await db.execute(
+            """
+            INSERT INTO held_notifications (opportunity_id, user_id, match_result_id, source, channel_username,
+                                            message_id)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+            """,
+            (opportunity_id, user_id, match_result_id, source, channel_username, message_id),
+        )
+        await db.commit()
+
+
+async def take_held(user_id: str) -> list[dict]:
+    """The held matches (with title/deadline/link), removed from the table."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT h.*, o.id, o.title, o.deadline_parsed, o.deadline_raw, o.apply_url
+            FROM held_notifications h JOIN opportunities o ON o.id = h.opportunity_id
+            WHERE h.user_id = ? ORDER BY h.held_at
+            """,
+            (user_id,),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+        await db.execute("DELETE FROM held_notifications WHERE user_id = ?", (user_id,))
+        await db.commit()
+    return rows

@@ -237,7 +237,15 @@ async def test_text_to_agent() -> None:
     update = make_update("show me ML internships")
     with patch("bot.handle_message", AsyncMock(return_value="Here is **#1** for you")) as agent:
         await bot.text_msg(update, ctx)
-    check("agent called with user id + text", agent.await_args.args == (USER, "show me ML internships"))
+    check("agent called with user id + text (not a reply -> no quoted message)",
+          agent.await_args.args == (USER, "show me ML internships", None))
+    reply_update = make_update("turn them on")
+    reply_update.message.reply_to_message = SimpleNamespace(
+        text="I have turned off your weekly digest.", caption=None, from_user=SimpleNamespace(is_bot=True))
+    with patch("bot.handle_message", AsyncMock(return_value="ok")) as reply_agent:
+        await bot.text_msg(reply_update, make_context())
+    check("a Telegram reply passes the replied-to message to the agent",
+          reply_agent.await_args.args == (USER, "turn them on", "(from the bot) I have turned off your weekly digest."))
     check("reply sent, Markdown bold rendered as HTML", update.message.last_reply() == "Here is <b>#1</b> for you")
     check("typing indicator shown", ctx.bot.send_chat_action.await_count == 1)
 
@@ -1561,6 +1569,114 @@ async def test_learning() -> None:
     await db.remove_channel(uid, "@LearnChan")
 
 
+async def test_pause() -> None:
+    import digest
+    import pause
+    import reminders
+    import tools
+    from telethon.sessions import StringSession
+    print("\n===== 20. Pause notifications =====")
+    uid, chat = "515151", 515151
+    today = date.today()
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+    await db.add_channel(uid, "@PauseChan")
+
+    async def seed(title, deadline):
+        opp = OpportunityData(title=title, type="competition", deadline_raw=str(deadline) if deadline else None,
+                              deadline_parsed=deadline, eligibility_requirements=None, eligible_countries=[],
+                              education_level=[], eligible_fields=[], benefits=[], funding_details=None,
+                              country="online", apply_url=None, application_fee=None, summary=title,
+                              is_opportunity=True, original_language="en")
+        return await db.store_opportunity(opp, f"pause seed {title}", "@PauseChan")
+
+    good = await seed("Paused Hackathon", today + timedelta(days=4))
+    closing = await seed("Closes During Pause", today + timedelta(days=1))
+
+    def result_for(opp_id, score=85, explore=False):
+        r = {"opportunity_id": opp_id, "match_result_id": None, "opportunity": {"title": "x"},
+             "match": {"relevance_score": score, "action": "highly_relevant", "eligibility": "eligible",
+                       "passed_hard_filters": True}}
+        return {**r, "explore": True} if explore else r
+
+    check("until in the past -> error", "error" in await tools.pause_notifications(uid, True, str(today)))
+    res = await tools.pause_notifications(uid, True)
+    check("pause_notifications(True) -> paused, no end day", res["paused"] is True and res["until"] is None
+          and await db.is_paused(uid, today))
+
+    notify = AsyncMock()
+    mon = monitor.ChannelMonitor(1, "0" * 32, None, notify=notify, threshold=60, session=StringSession())
+    with patch("monitor.process_post", AsyncMock(return_value=result_for(good))):
+        sent = await mon.handle_post("@PauseChan", 1, "post")
+    check("paused: a matching post is NOT sent", sent == 0 and notify.await_count == 0
+          and not await db.was_notified(good, uid))
+    with patch("monitor.process_post", AsyncMock(return_value=result_for(closing))):
+        await mon.handle_post("@PauseChan", 2, "post")
+
+    rem_id = await db.add_reminder(uid, today, good, "check it")
+    fake = AsyncMock()
+    await reminders.send_custom_reminders(fake, today)
+    check("paused: a due custom reminder is not sent (stays pending)", not sent_to(fake, chat))
+    await db.set_digest_settings(uid, enabled=True, weekday=today.weekday())
+    morning = datetime.combine(today, datetime.min.time()).replace(hour=digest.REMINDER_HOUR)
+    await digest.send_digests(fake, morning)
+    check("paused: no weekly digest", not sent_to(fake, chat))
+
+    await sql("UPDATE opportunities SET deadline_parsed = ? WHERE id = ?", (str(today - timedelta(days=1)), closing))
+    res = await tools.pause_notifications(uid, False)
+    ids = [o["id"] for o in res["missed_while_paused"]]
+    check("resume -> lists the held match, not the one that closed meanwhile", res["was_paused"] and ids == [good])
+    check("resume -> the listed match now counts as notified", await db.was_notified(good, uid)
+          and not await db.is_paused(uid, today))
+    await reminders.send_custom_reminders(fake, today)
+    check("after resume: the held reminder goes out", any("check it" in t for t in sent_to(fake, chat)))
+
+    await tools.pause_notifications(uid, True, str(today + timedelta(days=2)))
+    with patch("monitor.process_post", AsyncMock(return_value=result_for(closing, 55, explore=True))):
+        await mon.handle_post("@PauseChan", 3, "post")
+    check("paused: a bandit pick is dropped, not held", await db.take_held(uid) == [])
+    await db.set_pause(uid, today)  # the end day has come
+    check("end day reached -> not paused any more", not await db.is_paused(uid, today))
+    fake.reset_mock()
+    check("resume_ended tells the user and clears the pause",
+          await pause.resume_ended(fake, reminders._deliver, today) == 1
+          and "pause has ended" in sent_to(fake, chat)[0] and await db.get_pause(uid) is None)
+
+    update, context = make_update("/pause"), make_context()
+    update.effective_user.id = chat
+    await bot.pause_cmd(update, context)
+    check("/pause pauses", await db.is_paused(uid, today) and "Paused" in update.message.last_reply())
+    update = make_update("/resume")
+    update.effective_user.id = chat
+    await bot.resume_cmd(update, context)
+    check("/resume resumes", not await db.is_paused(uid, today) and "back on" in update.message.last_reply())
+    check("/pause and /resume are in the menu", {"pause", "resume"} <= set(bot.COMMANDS))
+
+
+async def test_memory_remove() -> None:
+    import tools
+    print("\n===== 21. Removing a memory note through update_profile =====")
+    uid = "616161"
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+    keep = (await tools.remember(uid, "Prefers online programs"))["memory_id"]
+    gone = (await tools.remember(uid, "Do not send any updates until further notice"))["memory_id"]
+    res = await tools.update_profile(uid, changes=[{"field": "memory_note", "value": str(gone), "mode": "remove"}])
+    notes = [m["text"] for m in await db.get_memories(uid)]
+    check("remove by ID deletes that note and adds nothing", res["changes"][0]["ok"]
+          and notes == ["Prefers online programs"])
+    res = await tools.update_profile(uid, changes=[{"field": "memory_note", "value": "online programs", "mode": "remove"}])
+    check("remove by text deletes the matching note", res["changes"][0]["ok"] and await db.get_memories(uid) == [])
+    res = await tools.update_profile(uid, changes=[{"field": "memory_note", "value": "1", "mode": "remove"}])
+    check("no matching note -> error, and NO note '1' is created", not res["changes"][0]["ok"]
+          and await db.get_memories(uid) == [])
+    text, _ = await bot._memory_view(uid)
+    await tools.remember(uid, "Can't travel before June")
+    text, _ = await bot._memory_view(uid)
+    note_id = (await db.get_memories(uid))[0]["id"]
+    check("/memory shows the note's real ID (what the agent uses)", f"[{note_id}] Can't travel" in text)
+
+
 async def main() -> None:
     await db.init_db()
     await test_start_flow()
@@ -1586,6 +1702,8 @@ async def main() -> None:
     await test_digest()
     await test_multi_step()
     await test_learning()
+    await test_pause()
+    await test_memory_remove()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

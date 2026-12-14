@@ -75,12 +75,19 @@ internships?"). Questions asking for advice about what kinds of opportunities su
 - Channels can't be added or removed with a tool: for such requests use general_question (the bot adds \
 a channel when the user sends its @username; /channels lists and removes them). NEVER use remember \
 for a request or command; remember is only for facts about the user.
+- "Stop sending (anything / updates / notifications) for now", "pause", "you can send again" -> \
+pause_notifications. Anything about the WEEKLY DIGEST (incl. "turn it/them back on" said about it) -> \
+set_digest. A request no tool can do -> \
+general_question (say it can't be done), never a memory note that pretends it was done.
 - Facts the user tells you about themselves: profile fields (education, interests, skills, languages, \
 location, age, fees, goals) -> update_profile; anything else lasting (plans, constraints, preferences, \
 what they applied to) -> remember. "I applied to #26" -> mark_applied. "Forget that ..." / "that's \
 no longer true" about a remembered note -> forget, with the note's [ID] from WHAT YOU REMEMBER.
 - Reminders: resolve the day from today's date and weekday below ("Friday" = the next Friday after \
 today; if today is Friday, a week from today).
+- If the message starts with THE USER IS REPLYING TO THIS EARLIER MESSAGE, the request is about what \
+that quoted message is about ("turn them on" under a message about the weekly digest = the digest; \
+"save this" under "#130 ..." = #130), even if other topics came up more recently.
 - Earlier turns of this conversation (if any) come before the current message. Use them to resolve \
 references: "save it", "the first one", "that one", "tell me more" refer to the opportunity IDs \
 (#N) in the latest replies. Act only on the CURRENT message; never redo an earlier request.
@@ -109,6 +116,9 @@ general_question, answer from general knowledge, tailored to the profile in the 
 "warning" if present. Saved opportunities already get automatic deadline alerts (7, 3, 1 days before \
 and on the day); say so only if the user seems unaware.
 - For remember / forget: confirm briefly what you will (no longer) remember; /memory shows all notes.
+- For pause_notifications: paused -> say what stops (from "what_stops"), until when, that channels \
+are still read and matches will be listed on resume, and how to resume ("resume" or /resume). Resumed -> \
+say notifications are back and list every "missed_while_paused" item as #ID + title + deadline.
 - For update_profile: for each entry in "changes", say what changed (field + new value) or why it \
 failed, exactly as in the result; "profile_now" is the true current profile.
 - Never state a fact about the user's data (their skills, saved items, scores...) that isn't in the \
@@ -331,8 +341,19 @@ def _done_line(calls: list[dict]) -> str:
             "send it next. Never claim it was done.\n\n")
 
 
+REPLY_QUOTE_CHARS = 1500  # the message the user replied to (Telegram "reply"), quoted to both calls
+
+
+def replied_block(replying_to: str | None) -> str:
+    """The message the user replied to with Telegram's Reply: "turn on them" means what THAT message was about."""
+    if not replying_to:
+        return ""
+    return ("THE USER IS REPLYING TO THIS EARLIER MESSAGE (resolve \"it\", \"them\", \"this\" from it; "
+            f"its language does not matter):\n\"\"\"\n{replying_to[:REPLY_QUOTE_CHARS]}\n\"\"\"\n\n")
+
+
 async def _write_response(message: str, calls: list[dict], history: list[dict] | None = None,
-                          memories: list[dict] | None = None) -> str:
+                          memories: list[dict] | None = None, replying_to: str | None = None) -> str:
     """LLM call 2: plain-text reply in the user's language, from every tool that ran. Earlier turns go
     in as a quoted block, not as real chat turns: as turns, an earlier Uzbek exchange pulled English
     replies into Uzbek."""
@@ -342,6 +363,7 @@ async def _write_response(message: str, calls: list[dict], history: list[dict] |
         + (f"EARLIER CONVERSATION (context only; its language does not matter):\n{_history_block(history)}\n\n"
            if history else "")
         + f"{_calls_block(calls)}\n\n"
+        + replied_block(replying_to)
         # The message goes last, right before the reply, so its language dominates.
         + f"USER MESSAGE:\n{message}\n\n"
         + _done_line(calls)
@@ -365,14 +387,15 @@ HISTORY_MINUTES = 24 * 60  # older turns are dropped: "save it" shouldn't reach 
 MEMORY_NOTES = 30  # newest long-term notes sent with every message
 
 
-async def run_agent(user_id: str, message: str) -> AgentTurn:
+async def run_agent(user_id: str, message: str, replying_to: str | None = None) -> AgentTurn:
+    """replying_to = the text of the message the user replied to in Telegram (None if not a reply)."""
     profile = await db.get_user_profile(user_id)
     history = await db.get_recent_chat(user_id, HISTORY_TURNS, HISTORY_MINUTES)
     memories = await db.get_memories(user_id, MEMORY_NOTES)
     profile_json = profile.model_dump_json() if profile else "null"
     calls, step, ran = [], None, set()
     for round_no in range(MAX_ROUNDS):
-        selected, step = await _select_tools(message, profile_json, history, memories, done=calls or None, step=step,
+        selected, step = await _select_tools(replied_block(replying_to) + message, profile_json, history, memories, done=calls or None, step=step,
                                              allow_then=round_no < MAX_ROUNDS - 1)
         if round_no and all(name == "general_question" for name, _ in selected):
             break  # the step turned out impossible (e.g. nothing found): the reply explains
@@ -386,13 +409,13 @@ async def run_agent(user_id: str, message: str) -> AgentTurn:
             break
     if any(c["tool"] in ("remember", "forget", "update_profile") for c in calls):  # reply sees notes as they are now
         memories = await db.get_memories(user_id, MEMORY_NOTES)
-    response = await _write_response(message, calls, history[-RESPONSE_HISTORY_TURNS:], memories)
+    response = await _write_response(message, calls, history[-RESPONSE_HISTORY_TURNS:], memories, replying_to)
     await db.add_chat_message(user_id, "user", message)
     await db.add_chat_message(user_id, "assistant", response, ",".join(c["tool"] for c in calls))
     first = calls[0]
     return AgentTurn(tool=first["tool"], args=first["args"], result=first["result"], response=response, calls=calls)
 
 
-async def handle_message(user_id: str, message: str) -> str:
+async def handle_message(user_id: str, message: str, replying_to: str | None = None) -> str:
     """Main entry point: user's message in, agent's reply out."""
-    return (await run_agent(user_id, message)).response
+    return (await run_agent(user_id, message, replying_to)).response

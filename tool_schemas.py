@@ -176,6 +176,24 @@ FUNCTION_DECLARATIONS = [
         },
     },
     {
+        "name": "pause_notifications",
+        "description": "Pause or resume EVERYTHING the bot sends on its own (new-opportunity notifications, "
+        "deadline alerts, reminders, weekly digest). 'stop sending for now', 'don't send anything until I say', "
+        "'pause notifications until Monday', 'xabar yubormay tur', 'не присылай пока' -> paused true. "
+        "'you can send again', 'resume', 'start sending' -> paused false (returns the matches found meanwhile). "
+        "Only the weekly digest -> set_digest instead.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "paused": {"type": "BOOLEAN", "description": "true = pause, false = resume."},
+                "until": {"type": "STRING", "nullable": True,
+                          "description": "Only when the user names an end: the day it ends by itself, YYYY-MM-DD "
+                          "(from today's date). null = until the user resumes."},
+            },
+            "required": ["paused"],
+        },
+    },
+    {
         "name": "remember",
         "description": "Store a lasting fact about the user that ISN'T a profile field (profile fields go "
         "to update_profile): plans, constraints, preferences, history. Never for requests or commands "
@@ -197,8 +215,9 @@ FUNCTION_DECLARATIONS = [
     },
     {
         "name": "forget",
-        "description": "Delete a stored memory note about the user ('forget that ...'). The notes and their "
-        "IDs are listed in the system prompt.",
+        "description": "Delete a stored memory note about the user ('forget that ...', 'forget note 12'). The "
+        "notes and their IDs are listed in the system prompt. Only a note whose ID or meaning matches the "
+        "request; if none matches, don't call this (use general_question: say no such note exists).",
         "parameters": {
             "type": "OBJECT",
             "properties": {"memory_id": {"type": "INTEGER", "description": "The note's ID."}},

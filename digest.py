@@ -91,6 +91,8 @@ async def send_digests(bot, now: datetime | None = None) -> int:
         due = due_date(settings["weekday"], today)
         if not settings["enabled"] or (today - due).days > LATE_DAYS:
             continue
+        if await db.is_paused(user_id, today):  # pause.py (not claimed: sent if it resumes within LATE_DAYS)
+            continue
         if not await db.claim_digest(user_id, due, today):
             continue  # already sent this week
         text = await build_digest(user_id, today)
