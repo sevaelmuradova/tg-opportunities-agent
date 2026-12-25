@@ -32,6 +32,13 @@ original_language). Do not translate them.
 can apply by citizenship or residence; ['worldwide'] when it explicitly says all countries/nationalities.
 - is_opportunity: false for news, results announcements, course/service ads, channel promos, \
 or reminders. For non-opportunities still fill every field as best you can (type 'other' if unsure).
+  Also false for AUDIENCE-ONLY events: a demo day, final, pitch day, award ceremony, graduation, \
+showcase or exhibition of a competition/program that others already take part in, where the reader can \
+only come to watch, cheer or network, even with "free registration" (that's a ticket, not an \
+application). It IS an opportunity when the reader takes part themselves: applies, registers as a \
+participant/team, competes, gets selected, or learns in a workshop/bootcamp/course. Standalone talks, \
+meetups, conferences and networking evenings (not the final stage of someone else's competition or \
+program) stay opportunities as before.
 - type 'reminder': a digest/list post that only recaps several earlier opportunities or their \
 upcoming deadlines (e.g. "deadlines ending this week") instead of announcing one opportunity. \
 Reminders are always is_opportunity false.
