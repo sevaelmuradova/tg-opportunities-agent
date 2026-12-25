@@ -1862,6 +1862,15 @@ async def test_feedback() -> None:
         await press(ctx, "fb:named")
         check("button after a restart (no draft) -> 'expired', nothing stored", len(await db.recent_feedback(10)) == 2)
 
+        ctx = make_context()
+        tester.id = owner  # the owner testing /feedback themselves
+        await bot.feedback_cmd(make_update("/feedback owner's own note"), ctx)
+        await press(ctx, "fb:anon")
+        tester.id = USER_ID
+        check("the owner's own feedback is saved but not echoed back to them",
+              ctx.bot.send_message.await_count == 0 and (await db.recent_feedback(1))[0]["text"] == "owner's own note")
+        await sql("DELETE FROM feedback WHERE text = ?", ("owner's own note",))
+
         update = make_update("/feedbacks")
         await bot.feedbacks_cmd(update, make_context())
         check("/feedbacks from a non-owner -> no answer", update.message.reply_text.await_count == 0)

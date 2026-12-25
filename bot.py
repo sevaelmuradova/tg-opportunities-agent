@@ -597,12 +597,12 @@ async def _send_feedback(query, context: ContextTypes.DEFAULT_TYPE, mode: str) -
     await db.add_feedback(draft, user_id, name)
     logger.info("Feedback received (%s)", "named" if name else "anonymous")
     owner = _owner_id()
-    if owner is not None:
+    if owner is not None and user.id != owner:  # the owner's own feedback isn't echoed back to them
         try:  # plain text on purpose: the user's words are never parsed as formatting
             await context.bot.send_message(owner, f"📝 Feedback from {name or 'an anonymous user'}:\n\n{draft}")
         except TelegramError as exc:  # stored anyway: /feedbacks shows it
             logger.warning("Couldn't forward feedback to the owner: %s", exc)
-    await query.edit_message_text("Thank you! Your feedback was sent" + ("" if name else " anonymously") + " ✓")
+    await query.edit_message_text("Thank you! Your feedback was sent ✓")
 
 
 async def feedbacks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
