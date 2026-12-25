@@ -12,8 +12,11 @@ research_notes/
 
 .DS_Store
 
-# local database
+# local database (+ its WAL-mode side files, which hold recent writes)
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # Telethon login session = full access to your Telegram account. Never commit.
 *.session

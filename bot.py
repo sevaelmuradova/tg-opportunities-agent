@@ -7,8 +7,10 @@ send_notification() is called by the monitor for relevant new posts.
 
 user_id everywhere = the Telegram user id as a string (in private chats it is also the chat id).
 """
+import asyncio
 import html
 import logging
+import os
 import re
 from datetime import date
 
@@ -19,7 +21,8 @@ from telegram import (
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters,
+    Application, BaseUpdateProcessor, CallbackQueryHandler, CommandHandler, ContextTypes, ConversationHandler,
+    MessageHandler, filters,
 )
 from telegram.request import HTTPXRequest
 
@@ -43,6 +46,10 @@ CHANNEL_MENTION_RE = re.compile(r"(?:^|[\s(])(?:@|(?:https?://)?t\.me/)([A-Za-z]
 ADD_WORDS = re.compile(r"\b(add|follow|monitor|track|watch|subscribe)|qo['‘`’]?sh|kuzat|obuna|қўш|кузат|добав|отслеж|подпиш|следи",
                        re.I)
 MAX_MESSAGE = 4000  # Telegram's limit is 4096 characters
+# Per-user channel limit: each new channel costs a scan (Gemini calls) and one more channel for the
+# monitor account to join (Telegram caps an account at ~500 channels and rate-limits joining).
+MAX_CHANNELS_PER_USER = int(os.environ.get("MAX_CHANNELS_PER_USER", "8"))
+UPDATE_CONCURRENCY = 32  # updates handled at once (different users in parallel; see PerUserProcessor)
 
 # ---------------------------------------------------------------- helpers
 
@@ -401,6 +408,12 @@ async def add_channel_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     channel = f"@{chat.username}"  # Telegram's own capitalisation
+    current = await db.get_user_channels(_uid(update))
+    if (len(current) >= MAX_CHANNELS_PER_USER
+            and channel.lower() not in {c.lower() for c in current}):
+        await update.message.reply_text(
+            f"You're monitoring {len(current)} channels, the limit for now. Remove one in /channels to add {channel}.")
+        return
     added = await db.add_channel(_uid(update), channel)
     monitor = context.application.bot_data.get("monitor")
     if added and monitor is not None:
@@ -410,8 +423,9 @@ async def add_channel_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if added else f"You're already monitoring {channel}."
     )
     if added and monitor is not None:
-        # Silent backfill: the user only sees notifications for matching posts. Background task: a backfill takes minutes, and PTB handles updates one at a time, so
-        # awaiting it here would freeze the bot for everyone until it finished.
+        # Silent backfill: the user only sees notifications for matching posts. Background task: a scan
+        # takes minutes (and waits in monitor's scan queue); awaiting it here would block this user's
+        # next messages (PerUserProcessor keeps each user's updates in order).
         context.application.create_task(_run_backfill(monitor, channel, _uid(update), context.bot))
 
 
@@ -533,11 +547,82 @@ async def resume_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                                     parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
+FEEDBACK_MAX = 2000  # characters kept from one feedback message
+
+
+def _owner_id() -> int | None:
+    """The bot owner's Telegram id (TELEGRAM_OWNER_ID in .env): receives /feedback, may use /feedbacks."""
+    value = os.environ.get("TELEGRAM_OWNER_ID", "").strip()
+    return int(value) if value.lstrip("-").isdigit() else None
+
+
+async def feedback_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/feedback <text>, or /feedback alone and the text in the next message. The user then chooses
+    to send it with their name or anonymously (fb:named / fb:anon buttons)."""
+    if not _allowed(update, context):
+        return
+    parts = re.split(r"\s", update.message.text or "", maxsplit=1)
+    text = parts[1].strip() if len(parts) > 1 else ""
+    if not text:
+        context.user_data["awaiting_feedback"] = True
+        await update.message.reply_text("What would you like to tell me? Write it in your next message: "
+                                        "what works, what doesn't, what you'd like the bot to do.")
+        return
+    await _ask_feedback_mode(update.message, context, text)
+
+
+async def _ask_feedback_mode(message, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    context.user_data["feedback_draft"] = text[:FEEDBACK_MAX]
+    await message.reply_text(
+        "How should I send it?",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Send with my name", callback_data="fb:named"),
+             InlineKeyboardButton("Send anonymously", callback_data="fb:anon")],
+            [InlineKeyboardButton("Cancel", callback_data="fb:cancel")]]))
+
+
+async def _send_feedback(query, context: ContextTypes.DEFAULT_TYPE, mode: str) -> None:
+    """Store the draft and forward it to the owner. Anonymous: no id or name is stored, forwarded or logged."""
+    draft = context.user_data.pop("feedback_draft", None)
+    if mode == "cancel":
+        await query.edit_message_text("Feedback cancelled.")
+        return
+    if not draft:  # e.g. the bot restarted in between (drafts live in memory)
+        await query.edit_message_text("That feedback draft expired. Please send /feedback again.")
+        return
+    user, name, user_id = query.from_user, None, None
+    if mode == "named":
+        name = user.full_name + (f" (@{user.username})" if user.username else "")
+        user_id = str(user.id)
+    await db.add_feedback(draft, user_id, name)
+    logger.info("Feedback received (%s)", "named" if name else "anonymous")
+    owner = _owner_id()
+    if owner is not None:
+        try:  # plain text on purpose: the user's words are never parsed as formatting
+            await context.bot.send_message(owner, f"📝 Feedback from {name or 'an anonymous user'}:\n\n{draft}")
+        except TelegramError as exc:  # stored anyway: /feedbacks shows it
+            logger.warning("Couldn't forward feedback to the owner: %s", exc)
+    await query.edit_message_text("Thank you! Your feedback was sent" + ("" if name else " anonymously") + " ✓")
+
+
+async def feedbacks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner only: the latest feedback."""
+    if update.effective_user is None or update.effective_user.id != _owner_id():
+        return  # for everyone else the command doesn't exist
+    rows = await db.recent_feedback(20)
+    if not rows:
+        await update.message.reply_text("No feedback yet.")
+        return
+    lines = [f"#{r['id']} {str(r['created_at'])[:16]} · {r['name'] or 'anonymous'}\n{r['text'][:500]}" for r in rows]
+    for chunk in _chunks("Latest feedback (newest first):\n\n" + "\n\n".join(lines)):
+        await update.message.reply_text(chunk)
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/start - set up your profile\n/channels - channels I monitor for you\n/saved - your saved "
         "opportunities\n/deadlines [days] - upcoming deadlines (default 7)\n/reminders - scheduled reminders"
-        "\n/digest - your weekly digest, now\n/pause, /resume - stop / restart my messages\n/memory - what I remember about you\n\nOr just write to me in Uzbek, Russian or English, e.g. "
+        "\n/digest - your weekly digest, now\n/pause, /resume - stop / restart my messages\n/memory - what I remember about you\n/feedback - tell the developer what you think (with your name or anonymously)\n\nOr just write to me in Uzbek, Russian or English, e.g. "
         "\"remind me about #26 on Friday\"."
     )
 
@@ -562,6 +647,9 @@ async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     message = update.message
     if message is None or not message.text:  # handlers only take new messages, but be safe
+        return
+    if context.user_data.pop("awaiting_feedback", False):  # the text after a bare /feedback
+        await _ask_feedback_mode(message, context, message.text)
         return
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
     try:
@@ -618,6 +706,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("Reminder cancelled" if cancelled else "Already sent or cancelled")
         text, markup = await _reminders_view(user_id)
         await query.edit_message_text(text, reply_markup=markup, disable_web_page_preview=True)
+    elif kind == "fb":
+        await query.answer()
+        await _send_feedback(query, context, value)
     elif kind == "rmmem":
         forgotten = await db.delete_memory(user_id, int(value))
         await query.answer("Forgotten" if forgotten else "Already forgotten")
@@ -657,23 +748,26 @@ async def send_notification(bot, user_id: str, post_text: str, post_entities: li
 
 # The menu Telegram shows when the user types "/". Telegram picks the description list matching the
 # user's app language (language_code); None = the default for every other language.
-COMMANDS = ("start", "channels", "saved", "deadlines", "reminders", "digest", "pause", "resume", "memory", "help",
-            "cancel")
+COMMANDS = ("start", "channels", "saved", "deadlines", "reminders", "digest", "pause", "resume", "memory", "feedback",
+            "help", "cancel")
 COMMAND_DESCRIPTIONS = {
     None: ("Set up or redo your profile", "Channels I monitor for you (add / remove)",
            "Your saved opportunities", "Saved deadlines coming up (e.g. /deadlines 30)",
            "Your scheduled reminders", "Your weekly digest, now",
-           "Stop my messages for now", "Start my messages again", "What I remember about you", "How to use this bot",
+           "Stop my messages for now", "Start my messages again", "What I remember about you",
+           "Tell the developer what you think", "How to use this bot",
            "Stop the profile setup"),
     "uz": ("Profilni sozlash yoki qayta to'ldirish", "Kuzatiladigan kanallar (qo'shish / o'chirish)",
            "Saqlangan imkoniyatlar", "Yaqinlashayotgan dedlaynlar (masalan /deadlines 30)",
            "Rejalashtirilgan eslatmalar", "Haftalik dayjest, hozir",
-           "Xabarlarni vaqtincha to'xtatish", "Xabarlarni qayta yoqish", "Siz haqingizda nimalarni eslab qolganim", "Botdan foydalanish",
+           "Xabarlarni vaqtincha to'xtatish", "Xabarlarni qayta yoqish", "Siz haqingizda nimalarni eslab qolganim",
+           "Fikr-mulohaza yuborish", "Botdan foydalanish",
            "Profil sozlashni to'xtatish"),
     "ru": ("Настроить или заново заполнить профиль", "Каналы, которые я отслеживаю (добавить / удалить)",
            "Сохранённые возможности", "Ближайшие дедлайны (например /deadlines 30)",
            "Запланированные напоминания", "Еженедельная сводка сейчас",
-           "Приостановить сообщения", "Снова присылать сообщения", "Что я о вас помню", "Как пользоваться ботом",
+           "Приостановить сообщения", "Снова присылать сообщения", "Что я о вас помню",
+           "Отправить отзыв разработчику", "Как пользоваться ботом",
            "Остановить настройку профиля"),
 }
 
@@ -711,10 +805,35 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.error("Unhandled error while processing an update", exc_info=error)
 
 
+class PerUserProcessor(BaseUpdateProcessor):
+    """Updates from DIFFERENT users run in parallel (up to max_concurrent_updates at once); one user's
+    updates still run one after another, in order. PTB's default handles every update sequentially:
+    with 30 people writing at once, the 30th waited for 29 agent replies (~2 Gemini calls each)."""
+
+    def __init__(self, max_concurrent_updates: int):
+        super().__init__(max_concurrent_updates)
+        self._locks: dict[int, asyncio.Lock] = {}
+
+    async def do_process_update(self, update: object, coroutine) -> None:
+        user = getattr(update, "effective_user", None)
+        if user is None:  # no user (e.g. a channel post): nothing to keep in order
+            await coroutine
+            return
+        async with self._locks.setdefault(user.id, asyncio.Lock()):
+            await coroutine
+
+    async def initialize(self) -> None:
+        pass
+
+    async def shutdown(self) -> None:
+        pass
+
+
 def build_application(token: str, allowed_users: set[int] | None = None) -> Application:
     app = (Application.builder().token(token)
            .request(_telegram_request(pool_size=256))  # PTB's default pool size
            .get_updates_request(_telegram_request(pool_size=1))  # polling uses one connection
+           .concurrent_updates(PerUserProcessor(UPDATE_CONCURRENCY))
            .build())
     app.bot_data["allowed_users"] = allowed_users or set()
     app.add_error_handler(on_error)
@@ -744,6 +863,8 @@ def build_application(token: str, allowed_users: set[int] | None = None) -> Appl
     app.add_handler(CommandHandler("digest", digest_cmd))
     app.add_handler(CommandHandler("pause", pause_cmd))
     app.add_handler(CommandHandler("resume", resume_cmd))
+    app.add_handler(CommandHandler("feedback", feedback_cmd))
+    app.add_handler(CommandHandler("feedbacks", feedbacks_cmd))  # owner only
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(MessageHandler(ADD_CHANNEL & text_only, add_channel_msg))

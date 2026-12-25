@@ -47,6 +47,14 @@ REMINDER_HOUR=9
 # Recommended: only these Telegram user ids may use the bot (comma-separated).
 # Get your id from @userinfobot.
 TELEGRAM_ALLOWED_USERS=123456789
+# Your own id: /feedback from users is forwarded to you, and only you can use /feedbacks.
+TELEGRAM_OWNER_ID=123456789
+
+# Optional, for many users (defaults shown):
+# MAX_CHANNELS_PER_USER=8           channels one person can monitor
+# GEMINI_CONCURRENCY=4              Gemini calls in flight at once (more wait their turn)
+# GEMINI_BACKGROUND_CONCURRENCY=2   of those, how many post scoring / channel scans may use
+# GEMINI_RPM=0                      >0 spaces calls to this many per minute (your key's limit), 0 = off
 ```
 
 Then install the dependencies:
@@ -73,9 +81,10 @@ Open your bot in Telegram:
 2. Send `/channels`, then send a channel username such as `@EduGrandsUz` (or a `t.me/...` link).
    Your account joins the channel so it receives new posts. Remove a channel with the button
    under `/channels`.
-3. Adding a channel also scans its posts from the last 30 days automatically, in the background:
-   you get a notification for each one that matches your profile (nothing if none match). This
-   can take a few minutes.
+3. Adding a channel also scans its posts from the last 14 days (up to 100) automatically, in the
+   background: you get a notification for each one that matches your profile (nothing if none match).
+   Scans run one at a time, so with several people adding channels it can take a while. Each person
+   can monitor up to `MAX_CHANNELS_PER_USER` channels (default 8).
 
 ### 6. It's monitoring
 Keep `main.py` running. If you stop it, nothing is lost: on the next start it first processes the posts
@@ -94,6 +103,7 @@ Telegram language). You can also ask "why didn't I get #53?" to see how a post w
 - `/reminders`: reminders you scheduled, with Cancel buttons
 - `/digest`: your weekly digest right now (it also arrives automatically every Sunday morning; say "send the digest on Fridays" or "turn off the weekly digest" to change that)
 - `/pause` / `/resume`: stop everything the bot sends by itself for a while (or say "don't send anything until Monday"); channels are still read, and what matched meanwhile is listed when you resume
+- `/feedback`: send the developer feedback; you choose to send it with your name or anonymously (anonymous feedback is stored with no name or id). The owner (`TELEGRAM_OWNER_ID`) gets each one in Telegram right away and can list the latest with `/feedbacks`
 - `/memory`: what the bot remembers about you, with Forget buttons. After about 20 Save/Dismiss presses it also adds weekly "Learned: …" notes from your choices; forget one and it won't come back
 - `/cancel`: stop the profile setup
 - Anything else is a message to the agent, for example "add Python to my skills" or

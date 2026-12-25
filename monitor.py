@@ -8,6 +8,7 @@ monitored channel (on startup and when a channel is added via /channels).
 """
 import asyncio
 import logging
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
 
@@ -15,24 +16,40 @@ from telegram import MessageEntity
 from telethon import TelegramClient, events
 from telethon.helpers import add_surrogate, del_surrogate
 from telethon.tl import types as tl
+from telethon.errors import FloodWaitError
 from telethon.tl.functions.channels import JoinChannelRequest
 
 import db
+import gemini
 import tools
 from bot import send_notification  # bot.py never imports monitor.py, so no import cycle
 from duplicates import notified_twin
 import learning
 import pause
 from matcher import should_notify
-from pipeline import process_post
+from pipeline import process_post, process_post_many
 
 logger = logging.getLogger(__name__)
 
-BACKFILL_LIMIT = 200  # max posts fetched per backfill
-BACKFILL_DELAY = 0.5
-BACKFILL_DAYS = 30
-CATCHUP_LIMIT = 200      # per channel per startup (newest first)
-CATCHUP_FIRST_DAYS = 2   # channels with no record yet (tracked from now on)  # seconds between pipeline calls, to go easy on Gemini's free tier
+BACKFILL_LIMIT = 100       # max posts fetched when a user adds a channel
+SCAN_DAYS = 14             # ...going back this many days (older posts' deadlines have mostly passed)
+BACKFILL_DELAY = 0.5       # seconds between pipeline calls, to go easy on Gemini's free tier
+BACKFILL_CONCURRENCY = 1   # channel scans run one at a time (a queue): 30 users adding channels at once
+                           # would otherwise all hit Gemini together
+BACKFILL_DAYS = 30         # catch-up after downtime looks back at most this far
+CATCHUP_LIMIT = 200        # per channel per startup (newest first)
+CATCHUP_FIRST_DAYS = 2     # channels with no record yet (tracked from now on)
+JOIN_DELAY = 2             # seconds between channel joins at startup (Telegram rate-limits joining)
+SHORT_FLOOD_WAIT = 60      # a FloodWait up to this long is waited out on the spot; longer -> retried later
+_SCAN_SLOTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _scan_slot() -> asyncio.Semaphore:
+    """The channel-scan queue (one per event loop: tests run several loops)."""
+    loop = asyncio.get_running_loop()
+    if loop not in _SCAN_SLOTS:
+        _SCAN_SLOTS[loop] = asyncio.Semaphore(BACKFILL_CONCURRENCY)
+    return _SCAN_SLOTS[loop]
 
 # notify(user_id, post_text, post_entities, channel_username, message_id, pipeline_result)
 Notifier = Callable[[str, str, list[MessageEntity], str, int, dict], Awaitable[None]]
@@ -121,6 +138,17 @@ def _count(n: int, singular: str, plural: str) -> str:
     return f"{n} {singular if n == 1 else plural}"
 
 
+async def _process_for(subscribers: list[str], text: str, channel: str, post_date) -> dict:
+    """{user_id: result or exception} for one post. One subscriber: process_post as always; several:
+    process_post_many (one extraction, LLM scoring batched across them)."""
+    if len(subscribers) == 1:
+        try:
+            return {subscribers[0]: await process_post(text, channel, subscribers[0], post_date=post_date)}
+        except LookupError as exc:
+            return {subscribers[0]: exc}
+    return await process_post_many(text, channel, subscribers, post_date=post_date)
+
+
 async def is_repost(result: dict, user_id: str) -> bool:
     """The same opportunity, posted again in other words, that this user was already notified about
     (duplicates.py). A post that moved a save (extends_saved) is always sent."""
@@ -132,7 +160,7 @@ async def is_repost(result: dict, user_id: str) -> bool:
     return twin is not None
 
 
-async def backfill_channel(client, channel: str, user_id: str, bot, days: int = 30, threshold: int = 60) -> dict:
+async def backfill_channel(client, channel: str, user_id: str, bot, days: int = SCAN_DAYS, threshold: int = 60) -> dict:
     """Fetch posts from the last `days` days and run each through the pipeline.
 
     Silent for the user apart from the results: sends a notification (same format as live ones) for
@@ -144,9 +172,10 @@ async def backfill_channel(client, channel: str, user_id: str, bot, days: int = 
         logger.info("Backfill %s skipped for user %s: no profile yet", channel, user_id)
         return {"scanned": 0, "matched": 0, "already_seen": 0, "failed": 0}
     key = (user_id, channel.lower())
-    tools.ACTIVE_SCANS.add(key)
+    tools.ACTIVE_SCANS.add(key)  # also while waiting in the queue: chat says "still scanning"
     try:
-        return await _backfill(client, channel, user_id, bot, days, threshold)
+        async with _scan_slot(), gemini.in_background():
+            return await _backfill(client, channel, user_id, bot, days, threshold)
     finally:
         tools.ACTIVE_SCANS.discard(key)
 
@@ -217,19 +246,50 @@ class ChannelMonitor:
         self.client.add_event_handler(
             self._on_new_message, events.NewMessage(func=lambda e: e.is_channel and not e.is_group)
         )
+        joined = await self._joined_channels()
         for channel in await db.get_all_monitored_channels():
+            if channel.lstrip("@").lower() in joined:
+                continue  # already a member: re-joining every start only spends Telegram's join quota
             await self.watch(channel)
-        logger.info("Monitor started")
+            await asyncio.sleep(JOIN_DELAY)
+        logger.info("Monitor started (%d channels already joined)", len(joined))
 
-    async def watch(self, channel_username: str) -> bool:
-        """Join a channel so its new posts reach us. Safe to call if already joined."""
+    async def _joined_channels(self) -> set[str]:
+        """Usernames (lowercase, no @) of the channels the monitor account is already in."""
+        try:
+            return {d.entity.username.lower() async for d in self.client.iter_dialogs()
+                    if d.is_channel and getattr(d.entity, "username", None)}
+        except Exception as exc:  # can't list them: join everything as before
+            logger.warning("Couldn't list joined channels: %s", exc)
+            return set()
+
+    async def watch(self, channel_username: str, retry: bool = True) -> bool:
+        """Join a channel so its new posts reach us. Safe to call if already joined. When Telegram says
+        "too many joins, wait N seconds" (FloodWait), wait and retry: right away for a short wait, else
+        in the background (the channel's history can still be scanned meanwhile: public channels
+        don't need joining for that)."""
         try:
             await self.client(JoinChannelRequest(channel_username))
             logger.info("Watching %s", channel_username)
             return True
-        except Exception as exc:  # invalid/private channel, flood wait, ...
+        except FloodWaitError as exc:
+            if not retry:
+                logger.warning("Could not join %s: flood wait again (%ss); it'll be joined at the next start",
+                               channel_username, exc.seconds)
+                return False
+            if exc.seconds <= SHORT_FLOOD_WAIT:
+                await asyncio.sleep(exc.seconds + 1)
+                return await self.watch(channel_username, retry=False)
+            logger.warning("Join limit: %s will be joined in %ss", channel_username, exc.seconds)
+            asyncio.get_running_loop().create_task(self._join_later(channel_username, exc.seconds + 1))
+            return False
+        except Exception as exc:  # invalid/private channel, ...
             logger.warning("Could not join %s: %s", channel_username, exc)
             return False
+
+    async def _join_later(self, channel_username: str, delay: int) -> None:
+        await asyncio.sleep(delay)
+        await self.watch(channel_username, retry=False)
 
     async def catch_up(self) -> dict[str, int]:
         """Process posts published while the bot was off: for every monitored channel, everything newer
@@ -262,7 +322,7 @@ class ChannelMonitor:
                             _count(len(posts), "post", "posts"))
         return done
 
-    async def backfill(self, channel_username: str, user_id: str, bot, days: int = 30) -> dict:
+    async def backfill(self, channel_username: str, user_id: str, bot, days: int = SCAN_DAYS) -> dict:
         """Scan the channel's recent posts for one user (called when they add the channel)."""
         return await backfill_channel(self.client, channel_username, user_id, bot, days, self.threshold)
 
@@ -285,15 +345,22 @@ class ChannelMonitor:
         llm_text = expand_links(text, entities, reply_markup)
         bot_entities = to_bot_entities(entities)
 
+        try:
+            async with gemini.in_background():  # chat replies keep priority over post scoring
+                results = await _process_for(subscribers, llm_text, channel, post_date)
+        except Exception:  # Gemini down for the extraction, ... -> don't kill the monitor
+            logger.exception("Pipeline failed for %s/%s", channel, message_id)
+            return 0
+
         sent = 0
         for user_id in subscribers:
-            try:
-                result = await process_post(llm_text, channel, user_id, post_date=post_date)
-            except LookupError:  # this user never finished /start (no profile yet)
+            result = results.get(user_id)
+            if isinstance(result, LookupError):  # this user never finished /start (no profile yet)
                 logger.info("Skipping %s for user %s: no profile", channel, user_id)
                 continue
-            except Exception:  # Gemini down, bad output, ... -> don't kill the monitor
-                logger.exception("Pipeline failed for %s/%s (user %s)", channel, message_id, user_id)
+            if isinstance(result, Exception) or result is None:  # bad output for this user, ...
+                logger.error("Pipeline failed for %s/%s (user %s)", channel, message_id, user_id,
+                             exc_info=result if isinstance(result, Exception) else None)
                 continue
 
             score = result["match"]["relevance_score"]

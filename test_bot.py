@@ -934,7 +934,8 @@ async def test_extensions() -> None:
     mon = monitor.ChannelMonitor(1, "0" * 32, None, notify=AsyncMock(), threshold=60, session=StringSession())
     low = {"opportunity_id": new_id, "match_result_id": None, "extends_saved": old_id,
            "opportunity": new_opp.model_dump(mode="json"), "match": {"relevance_score": 30, "eligibility": "eligible"}}
-    with patch("monitor.process_post", AsyncMock(return_value=low)):
+    many = AsyncMock(side_effect=lambda text, channel, subs, post_date=None: {u: low for u in subs})
+    with patch("monitor.process_post", AsyncMock(return_value=low)), patch("monitor.process_post_many", many):
         await mon.handle_post("@edugrandsuz", 9001, new_text, [], None)
     check("extension of a saved post is notified even with a low score",
           any(c.args[0] == uid for c in mon.notify.await_args_list))
@@ -990,14 +991,17 @@ async def test_extract_once() -> None:
     scored = MatchResult(opportunity_title="Shared ML Camp", passed_hard_filters=True, relevance_score=80,
                          match_explanation="x", action="highly_relevant", fit_score=80, eligibility="eligible")
     match = AsyncMock(return_value=scored)
+    many = AsyncMock(side_effect=lambda opp, people, **kw: [scored] * len(people))
     mon = monitor.ChannelMonitor(1, "0" * 32, None, notify=AsyncMock(), threshold=60, session=StringSession())
     post = "Shared ML Camp: a free online ML camp for everyone. Apply now!"
-    with patch("pipeline.extract_opportunity", extract), patch("pipeline.match_opportunity", match):
+    with patch("pipeline.extract_opportunity", extract), patch("pipeline.match_many", many):
         await mon.handle_post("@sharedchan", 501, post, [], None)
         await mon.handle_post("@sharedchan", 501, post, [], None)  # the same post again (edit, re-scan)
     check("2 subscribers, the post seen twice -> extracted ONCE", extract.await_count == 1)
-    check("...but scored for each subscriber", match.await_count >= 2)
-    ids = {r["opportunity_id"] for r in [await pipeline.process_post(post, "@sharedchan", u) for u in users]}
+    check("...and scored for both subscribers in ONE batched match_many call per post",
+          many.await_count == 2 and all(len(c.args[1]) == 2 for c in many.await_args_list))
+    with patch("pipeline.match_opportunity", match):  # (no real Gemini call)
+        ids = {r["opportunity_id"] for r in [await pipeline.process_post(post, "@sharedchan", u) for u in users]}
     check("every subscriber gets the same stored opportunity", len(ids) == 1 and extract.await_count == 1)
     check("both were notified", {c.args[0] for c in mon.notify.await_args_list} == set(users))
     reused = await pipeline.extract_or_reuse(post, "@other")
@@ -1117,8 +1121,8 @@ async def test_backfill() -> None:
         counts = await monitor.backfill_channel(client, "@EduGrandsUz", USER, fake_bot, days=30, threshold=60)
 
         channel, kwargs = client.call
-        check("iter_messages(channel, limit=200, offset_date=now)",
-              channel == "@EduGrandsUz" and kwargs["limit"] == 200
+        check(f"iter_messages(channel, limit={monitor.BACKFILL_LIMIT}, offset_date=now)",
+              channel == "@EduGrandsUz" and kwargs["limit"] == monitor.BACKFILL_LIMIT
               and abs((datetime.now(timezone.utc) - kwargs["offset_date"]).total_seconds()) < 60)
         texts = [c.args[0] for c in pipeline.await_args_list]
         check("processes the 3 text posts, oldest first",
@@ -1677,6 +1681,198 @@ async def test_memory_remove() -> None:
     check("/memory shows the note's real ID (what the agent uses)", f"[{note_id}] Can't travel" in text)
 
 
+async def test_load() -> None:
+    import gemini
+    import matcher
+    import time
+    from telethon.errors import FloodWaitError
+    from telethon.sessions import StringSession
+    print("\n===== 22. Many users at once (offline, fake Gemini) =====")
+
+    # --- 30 users writing at the same moment: handled in parallel, each user's messages in order
+    proc = bot.PerUserProcessor(32)
+    order: list[tuple[int, int]] = []
+
+    async def handler(uid: int, n: int):
+        await asyncio.sleep(0.2)  # ~ an agent reply
+        order.append((uid, n))
+
+    def upd(uid):
+        return SimpleNamespace(effective_user=SimpleNamespace(id=uid))
+
+    start = time.monotonic()
+    async with proc:
+        await asyncio.gather(*(proc.process_update(upd(u), handler(u, 0)) for u in range(30)),
+                             *(proc.process_update(upd(999), handler(999, n)) for n in range(3)))
+    took = time.monotonic() - start
+    check(f"30 users at once answered in parallel ({took:.1f}s, not 30 x 0.2 s)", took < 1.5)
+    check("one user's 3 messages handled one after another, in order",
+          [n for u, n in order if u == 999] == [0, 1, 2])
+
+    # --- the Gemini limiter: never more than GEMINI_CONCURRENCY calls at once, background capped lower
+    live = {"all": 0, "bg": 0, "max_all": 0, "max_bg": 0}
+
+    async def fake_call(background: bool):
+        async def run():
+            async with gemini._slot():
+                live["all"] += 1
+                live["bg"] += background
+                live["max_all"] = max(live["max_all"], live["all"])
+                live["max_bg"] = max(live["max_bg"], live["bg"])
+                await asyncio.sleep(0.02)
+                live["all"] -= 1
+                live["bg"] -= background
+        if background:
+            async with gemini.in_background():
+                await run()
+        else:
+            await run()
+
+    await asyncio.gather(*(fake_call(i % 2 == 0) for i in range(40)))
+    check(f"limiter: at most {gemini.GEMINI_CONCURRENCY} Gemini calls in flight (saw {live['max_all']})",
+          live["max_all"] <= gemini.GEMINI_CONCURRENCY)
+    check(f"limiter: background work holds at most {gemini.GEMINI_BACKGROUND_CONCURRENCY} slots (saw {live['max_bg']})",
+          live["max_bg"] <= gemini.GEMINI_BACKGROUND_CONCURRENCY)
+
+    # --- batch scoring: one call per 8 people; a person missing from the answer is scored alone
+    opp = OpportunityData(title="Load ML Camp", type="program", deadline_raw=None, eligibility_requirements=None,
+                          eligible_countries=[], education_level=[], eligible_fields=["ML"], benefits=[],
+                          funding_details=None, country="online", apply_url=None, application_fee=None,
+                          summary="An ML camp.", is_opportunity=True, original_language="en")
+    calls = {"batch": 0, "single": 0}
+
+    def fake_score(label="P1"):
+        return {"person": label, "fit_score": 85, "eligibility": "eligible", "eligibility_rule": "none",
+                "eligibility_reason": "No restrictions stated that exclude you.", "match_explanation": "Fits."}
+
+    async def fake_generate(system, text, model):
+        if model is matcher.BatchScores:
+            calls["batch"] += 1
+            labels = [line.strip("= ").strip() for line in text.splitlines() if line.startswith("===== P")]
+            return matcher.BatchScores(scores=[fake_score(l) for l in labels if l != "P3"])  # P3 "forgotten"
+        calls["single"] += 1
+        return matcher.LLMScore(**{k: v for k, v in fake_score().items() if k != "person"})
+
+    profile = bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                              fields_of_interest=["ml"], skills=[], languages=[], goals="x")
+    with patch("matcher.generate_structured", fake_generate):
+        scores = await matcher.llm_score_many(opp, [(profile, [], [])] * 20)
+    check("20 people scored with 3 batch calls (8+8+4) instead of 20", calls["batch"] == 3 and len(scores) == 20)
+    check("a person the answer left out (P3 in each batch) is scored on their own", calls["single"] == 3)
+
+    # --- end to end: a new post in a channel with 30 subscribers
+    users = [str(700000 + i) for i in range(30)]
+    for u in users:
+        await db.store_user_profile(u, profile)
+        await db.add_channel(u, "@LoadChan")
+    calls.update(batch=0, single=0)
+    notify = AsyncMock()
+    mon = monitor.ChannelMonitor(1, "0" * 32, None, notify=notify, threshold=60, session=StringSession())
+    with patch("pipeline.extract_opportunity", AsyncMock(return_value=opp)), \
+            patch("matcher.generate_structured", fake_generate), \
+            patch("matcher.official_rules.check", AsyncMock(return_value=None)):
+        sent = await mon.handle_post("@loadchan", 1, "Load ML Camp: free online ML camp, apply now!", [], None)
+    check(f"30 subscribers: {calls['batch']} batch scoring calls (+{calls['single']} retries) instead of 30, "
+          f"{sent} notifications", calls["batch"] == 4 and sent == 30)
+
+    # --- channel scans wait in a queue: one at a time
+    running = {"now": 0, "max": 0}
+
+    async def fake_backfill(*args, **kwargs):
+        running["now"] += 1
+        running["max"] = max(running["max"], running["now"])
+        await asyncio.sleep(0.05)
+        running["now"] -= 1
+        return {}
+
+    with patch("monitor._backfill", fake_backfill):
+        await asyncio.gather(*(monitor.backfill_channel(None, f"@Chan{i}", users[i], None) for i in range(5)))
+    check(f"5 channel scans requested at once run one at a time (max {running['max']})",
+          running["max"] == monitor.BACKFILL_CONCURRENCY)
+
+    # --- per-user channel limit
+    ctx = make_context()
+    ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="OneTooMany")
+    ctx.application.bot_data["monitor"] = SimpleNamespace(watch=AsyncMock(return_value=True),
+                                                          backfill=AsyncMock(return_value={}))
+    capped = "730000"
+    for i in range(bot.MAX_CHANNELS_PER_USER):
+        await db.add_channel(capped, f"@Cap{i}")
+    update = make_update("@OneTooMany")
+    update.effective_user.id = int(capped)
+    await bot.add_channel_msg(update, ctx)
+    check(f"channel limit ({bot.MAX_CHANNELS_PER_USER}) -> refused with a hint",
+          "@OneTooMany" not in await db.get_user_channels(capped) and "/channels" in update.message.last_reply())
+
+    # --- Telegram's join limit: a short FloodWait is waited out, then joined
+    joiner = monitor.ChannelMonitor(1, "0" * 32, None, notify=AsyncMock(), session=StringSession())
+    attempts = []
+
+    async def fake_join(request):
+        attempts.append(request)
+        if len(attempts) == 1:
+            raise FloodWaitError(request=None, capture=5)
+
+    joiner.client = fake_join
+    with patch("monitor.asyncio.sleep", AsyncMock()) as slept:
+        joined = await joiner.watch("@SlowChan")
+    check("FloodWait 5 s -> waited, retried, joined", joined and len(attempts) == 2 and slept.await_args.args[0] == 6)
+
+
+async def test_feedback() -> None:
+    print("\n===== 23. /feedback =====")
+    owner = 424242
+    tester = SimpleNamespace(id=USER_ID, full_name="Test User", username="tester")
+
+    def press(ctx, data):
+        update = make_update(callback_data=data)
+        update.callback_query.from_user = tester
+        return bot.button(update, ctx)
+
+    with patch.dict(os.environ, {"TELEGRAM_OWNER_ID": str(owner)}):
+        ctx = make_context()
+        update = make_update("/feedback the deadlines are great but too many notifications")
+        await bot.feedback_cmd(update, ctx)
+        check("/feedback <text> -> asks: with name or anonymously", "How should I send it" in update.message.last_reply()
+              and ctx.user_data.get("feedback_draft", "").startswith("the deadlines"))
+        await press(ctx, "fb:anon")
+        sent = ctx.bot.send_message.await_args
+        stored = (await db.recent_feedback(1))[0]
+        check("anonymous -> forwarded to the owner without any name",
+              sent.args[0] == owner and "anonymous" in sent.args[1] and "Test User" not in sent.args[1])
+        check("anonymous -> stored with NO user id or name", stored["user_id"] is None and stored["name"] is None
+              and stored["text"].startswith("the deadlines"))
+
+        ctx = make_context()
+        update = make_update("/feedback")
+        await bot.feedback_cmd(update, ctx)
+        check("bare /feedback -> asks for the text", "next message" in update.message.last_reply())
+        follow = make_update("please add Russian channels")
+        with patch("bot.handle_message", AsyncMock()) as agent:
+            await bot.text_msg(follow, ctx)
+        check("...the next message becomes the feedback (not sent to the agent)",
+              agent.await_count == 0 and ctx.user_data.get("feedback_draft") == "please add Russian channels")
+        await press(ctx, "fb:named")
+        stored = (await db.recent_feedback(1))[0]
+        check("with name -> owner sees name + @username; stored with the user id",
+              "Test User (@tester)" in ctx.bot.send_message.await_args.args[1]
+              and stored["user_id"] == str(USER_ID) and stored["name"] == "Test User (@tester)")
+
+        ctx = make_context()
+        await press(ctx, "fb:named")
+        check("button after a restart (no draft) -> 'expired', nothing stored", len(await db.recent_feedback(10)) == 2)
+
+        update = make_update("/feedbacks")
+        await bot.feedbacks_cmd(update, make_context())
+        check("/feedbacks from a non-owner -> no answer", update.message.reply_text.await_count == 0)
+        update = make_update("/feedbacks")
+        update.effective_user.id = owner
+        await bot.feedbacks_cmd(update, make_context())
+        listing = update.message.last_reply()
+        check("/feedbacks for the owner lists both, newest first",
+              listing.index("please add Russian") < listing.index("the deadlines") and "anonymous" in listing)
+
+
 async def main() -> None:
     await db.init_db()
     await test_start_flow()
@@ -1704,6 +1900,8 @@ async def main() -> None:
     await test_learning()
     await test_pause()
     await test_memory_remove()
+    await test_load()
+    await test_feedback()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

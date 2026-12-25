@@ -4,7 +4,7 @@ import logging
 from db import (earlier_versions, get_feedback_examples, get_memories, get_opportunity_by_raw_text, get_user_profile,
                 latest_action, record_action, store_match_result, store_opportunity)
 from extract import extract_opportunity
-from matcher import match_opportunity
+from matcher import match_many, match_opportunity
 from models import OpportunityData
 from prefilter import likely_opportunity
 
@@ -61,14 +61,48 @@ async def process_post(text: str, source_channel: str | None, user_id: str, post
         raise LookupError(f"No profile stored for user '{user_id}'; call store_user_profile() first")
 
     opportunity_id, opportunity = await extract_or_reuse(text, source_channel, post_date)
-
-    # Learning level 1: the user's recent saves/dismissals as examples (never this post itself).
-    feedback = await get_feedback_examples(user_id, exclude_opportunity_id=opportunity_id)
-    notes = [m["text"] for m in await get_memories(user_id, MEMORY_NOTES)]  # long-term memory
+    feedback, notes = await _learning_inputs(user_id, opportunity_id)
     match = await match_opportunity(opportunity, profile, feedback, notes, raw_text=text, opportunity_id=opportunity_id)
+    return await _store(user_id, opportunity_id, opportunity, match)
+
+
+async def process_post_many(text: str, source_channel: str | None, user_ids: list[str],
+                            post_date=None) -> dict[str, dict | Exception]:
+    """process_post for every subscriber of a channel at once: one extraction, and the LLM scoring in
+    batches (matcher.match_many: one call per 8 users instead of one per user). Returns {user_id: result
+    dict, or the exception for that user (LookupError = no profile yet)}; a failure that hits everyone
+    (e.g. extraction) is raised."""
+    profiles = {u: await get_user_profile(u) for u in user_ids}
+    out: dict[str, dict | Exception] = {
+        u: LookupError(f"No profile stored for user '{u}'") for u, p in profiles.items() if p is None}
+    ready = [u for u, p in profiles.items() if p is not None]
+    if not ready:
+        return out
+    opportunity_id, opportunity = await extract_or_reuse(text, source_channel, post_date)
+    people = []
+    for u in ready:
+        feedback, notes = await _learning_inputs(u, opportunity_id)
+        people.append((profiles[u], feedback, notes))
+    matches = await match_many(opportunity, people, raw_text=text, opportunity_id=opportunity_id)
+    for u, match in zip(ready, matches):
+        try:
+            out[u] = await _store(u, opportunity_id, opportunity, match)
+        except Exception as exc:  # e.g. a DB hiccup for one user: the others still get theirs
+            out[u] = exc
+    return out
+
+
+async def _learning_inputs(user_id: str, opportunity_id: int) -> tuple[list[dict], list[str]]:
+    """Learning level 1: the user's recent saves/dismissals as examples (never this post itself),
+    plus their long-term memory notes."""
+    feedback = await get_feedback_examples(user_id, exclude_opportunity_id=opportunity_id)
+    notes = [m["text"] for m in await get_memories(user_id, MEMORY_NOTES)]
+    return feedback, notes
+
+
+async def _store(user_id: str, opportunity_id: int, opportunity: OpportunityData, match) -> dict:
     match_result_id = await store_match_result(opportunity_id, match, user_id)
     extends_saved = await carry_over_save(opportunity_id, opportunity, user_id)
-
     return {
         "extends_saved": extends_saved,
         "opportunity_id": opportunity_id,

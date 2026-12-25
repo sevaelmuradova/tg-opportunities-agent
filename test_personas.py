@@ -9,12 +9,14 @@ x ten realistic opportunities. Every pair has the expected outcome written down 
 Reports notification precision/recall per person, eligibility verdicts on fitting posts, and every
 disagreement with the model's reasons. The official-page check is off (the posts are made up).
 
-Run: .venv/bin/python test_personas.py      (~60 scoring calls; the free tier may slow it down)
+Run: .venv/bin/python test_personas.py          (~60 scoring calls, one per pair)
+     .venv/bin/python test_personas.py --batch  (~10: all six people per post in one call, like the monitor)
 """
 import asyncio
+import sys
 from collections import defaultdict
 
-from matcher import match_opportunity, should_notify
+from matcher import match_many, match_opportunity, should_notify
 from models import OpportunityData, UserProfile
 
 THRESHOLD = 60
@@ -101,20 +103,39 @@ EXPECTED = {
 }
 
 
-async def main() -> None:
-    rows, failed = [], []
-    for person, profile in PEOPLE.items():
+async def scored_pairs(batch: bool):
+    """(person, post, match or exception). batch=True: all six people per post in ONE call
+    (matcher.match_many, as the monitor does for a channel's subscribers); else one call per pair."""
+    if batch:
         for post, opportunity in POSTS.items():
-            expected = EXPECTED[person].get(post, "n")
             try:
-                match = await match_opportunity(opportunity, profile, web_check=False)
-            except Exception as exc:  # Gemini down: report, don't count
-                failed.append((person, post, f"{type(exc).__name__}: {exc}"))
-                continue
-            rows.append({"person": person, "post": post, "expected": expected, "match": match,
-                         "notified": should_notify(match.model_dump(), THRESHOLD)})
-            print(f"{person:<22} {post:<24} expected {expected}  -> notified={rows[-1]['notified']!s:<5} "
-                  f"fit={match.fit_score} eligibility={match.eligibility}")
+                matches = await match_many(opportunity, [(p, None, None) for p in PEOPLE.values()], web_check=False)
+            except Exception as exc:
+                matches = [exc] * len(PEOPLE)
+            for person, match in zip(PEOPLE, matches):
+                yield person, post, match
+    else:
+        for person, profile in PEOPLE.items():
+            for post, opportunity in POSTS.items():
+                try:
+                    yield person, post, await match_opportunity(opportunity, profile, web_check=False)
+                except Exception as exc:
+                    yield person, post, exc
+
+
+async def main() -> None:
+    batch = "--batch" in sys.argv
+    print("Mode:", "BATCH (one scoring call per post for all 6 people)" if batch else "one call per pair")
+    rows, failed = [], []
+    async for person, post, match in scored_pairs(batch):
+        expected = EXPECTED[person].get(post, "n")
+        if isinstance(match, Exception):  # Gemini down: report, don't count
+            failed.append((person, post, f"{type(match).__name__}: {match}"))
+            continue
+        rows.append({"person": person, "post": post, "expected": expected, "match": match,
+                     "notified": should_notify(match.model_dump(), THRESHOLD)})
+        print(f"{person:<22} {post:<24} expected {expected}  -> notified={rows[-1]['notified']!s:<5} "
+              f"fit={match.fit_score} eligibility={match.eligibility}")
 
     print("\n===== per person: notifications (y = should notify; n/e = shouldn't; ? not counted) =====")
     per = defaultdict(lambda: {"tp": 0, "fp": 0, "fn": 0, "tn": 0})

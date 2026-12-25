@@ -1,6 +1,11 @@
 """Shared Gemini plumbing: Pydantic -> responseSchema conversion, retries/model fallback, structured calls."""
 import asyncio
+import contextvars
 import logging
+import os
+import time
+import weakref
+from contextlib import asynccontextmanager
 from typing import TypeVar
 
 import httpx
@@ -16,6 +21,81 @@ MAX_ROUNDS = 3  # each round tries every model in GEMINI_MODELS once
 BASE_DELAY = 5  # seconds to wait after a round where all models failed; doubles: 5, 10
 # Overloaded / out of quota / temporary server error / model not available -> try the next model.
 FALLBACK_STATUSES = {404, 429, 500, 502, 503, 504}
+
+# ---------------------------------------------------------------- limiter
+# With many users at once, firing every call immediately just turns into a burst of 429s. Calls wait
+# for a slot instead: at most GEMINI_CONCURRENCY in flight, of which background work (scoring new
+# posts, channel scans, weekly learning: code inside `in_background()`) may hold only
+# GEMINI_BACKGROUND_CONCURRENCY, so a chat reply never queues behind a 30-day scan. GEMINI_RPM > 0
+# also spaces request starts (e.g. 15 = one every 4 s); 0 = off (the default; set it to the key's
+# per-minute limit if 429s are frequent).
+GEMINI_CONCURRENCY = max(1, int(os.environ.get("GEMINI_CONCURRENCY", "4")))
+GEMINI_BACKGROUND_CONCURRENCY = max(1, min(GEMINI_CONCURRENCY, int(os.environ.get("GEMINI_BACKGROUND_CONCURRENCY", "2"))))
+GEMINI_RPM = max(0, int(os.environ.get("GEMINI_RPM", "0")))
+_background = contextvars.ContextVar("gemini_background", default=False)
+
+
+class _Limits:
+    def __init__(self) -> None:
+        self.all = asyncio.Semaphore(GEMINI_CONCURRENCY)
+        self.background = asyncio.Semaphore(GEMINI_BACKGROUND_CONCURRENCY)
+        self.pace = asyncio.Lock()
+        self.next_start = 0.0
+
+
+_LIMITS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Limits]" = weakref.WeakKeyDictionary()
+
+
+@asynccontextmanager
+async def in_background():
+    """Mark the Gemini calls made inside as background work (lower share of the slots)."""
+    token = _background.set(True)
+    try:
+        yield
+    finally:
+        _background.reset(token)
+
+
+@asynccontextmanager
+async def _slot():
+    """Wait for a free request slot (per event loop: tests run several loops in one process)."""
+    loop = asyncio.get_running_loop()
+    limits = _LIMITS.get(loop)
+    if limits is None:
+        limits = _LIMITS[loop] = _Limits()
+    background = _background.get()
+    if background:
+        await limits.background.acquire()
+    try:
+        async with limits.all:
+            if GEMINI_RPM:
+                async with limits.pace:
+                    wait = limits.next_start - time.monotonic()
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    limits.next_start = time.monotonic() + 60 / GEMINI_RPM
+            yield
+    finally:
+        if background:
+            limits.background.release()
+
+
+def inline_refs(schema: dict) -> dict:
+    """Replace Pydantic's {"$ref": "#/$defs/X"} (nested models, e.g. a list of objects) with the
+    definition itself: Gemini's responseSchema has no references."""
+    defs = schema.get("$defs", {})
+
+    def resolve(node):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                target = resolve(defs[node["$ref"].split("/")[-1]])
+                return {**target, **{k: resolve(v) for k, v in node.items() if k != "$ref"}}
+            return {k: resolve(v) for k, v in node.items() if k != "$defs"}
+        if isinstance(node, list):
+            return [resolve(v) for v in node]
+        return node
+
+    return resolve(schema)
 
 
 def to_gemini_schema(schema: dict) -> dict:
@@ -50,10 +130,11 @@ async def post_with_retries(payload: dict | None = None, models: list[str] | Non
         for round_no in range(1, MAX_ROUNDS + 1):
             for model in models:
                 try:
-                    response = await client.post(
-                        gemini_api_url(model, method), headers={"x-goog-api-key": get_api_key()},
-                        json=build(model) if build else payload
-                    )
+                    async with _slot():  # the limiter above: waiting here, not while backing off
+                        response = await client.post(
+                            gemini_api_url(model, method), headers={"x-goog-api-key": get_api_key()},
+                            json=build(model) if build else payload
+                        )
                 except httpx.TransportError as exc:  # includes timeouts and connection errors
                     last_error, reason = exc, type(exc).__name__
                 else:
@@ -100,7 +181,7 @@ async def generate_structured(system_prompt: str, user_text: str, output_model: 
         "generationConfig": {
             "temperature": 0,
             "responseMimeType": "application/json",
-            "responseSchema": to_gemini_schema(output_model.model_json_schema()),
+            "responseSchema": to_gemini_schema(inline_refs(output_model.model_json_schema())),
         },
     }
     response = await post_with_retries(payload)

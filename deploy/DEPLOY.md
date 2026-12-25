@@ -48,6 +48,9 @@ sudo chmod 600 /home/tgbot/tg-agent/{.env,monitor.session,opportunity_bot.db}
 (No session file? Run `sudo -iu tgbot` → `cd tg-agent && .venv/bin/python main.py` once, log in with
 the code Telegram sends, Ctrl+C, `exit`.)
 
+Optional, for testers: in `.env` add `TELEGRAM_OWNER_ID=<your Telegram id>` so `/feedback` reaches you
+(`sudo -u tgbot nano /home/tgbot/tg-agent/.env`).
+
 ## 4. Start it as a service
 
 ```sh

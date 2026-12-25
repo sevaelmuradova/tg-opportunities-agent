@@ -7,15 +7,19 @@ Everything in Stage 1 is deliberately conservative: when a value can't be parsed
 confidence (e.g. no deadline_parsed, an unknown currency, an unfamiliar region),
 the opportunity passes and Stage 2 judges it.
 """
+import asyncio
+import logging
 import re
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 
 from gemini import generate_structured
 import eligibility as official_rules
 from models import Eligibility, MatchAction, MatchResult, OpportunityData, UserProfile
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- text helpers
 
@@ -405,6 +409,61 @@ async def llm_score(opp: OpportunityData, profile: UserProfile, feedback: list[d
     return await generate_structured(SCORING_PROMPT, user_text, LLMScore)
 
 
+# ---------------------------------------------------------------- batch scoring (many users, one call)
+# The free tier limits REQUESTS: scoring a new post for 30 subscribers one by one costs 30 calls.
+# llm_score_many() judges up to BATCH_SIZE people per call, each with their own profile, notes and
+# feedback, under the same instructions; anyone the answer misses is scored on their own.
+BATCH_SIZE = 8
+
+BATCH_PROMPT = (
+    "You receive ONE opportunity and SEVERAL people, labelled P1, P2, ... Judge EACH person completely "
+    "separately, exactly as the instructions below describe for one person: one person's profile, notes "
+    "or feedback must never influence another person's judgment, and the order of the people doesn't "
+    "matter. Return exactly one entry per person, with their label in `person`.\n\n" + SCORING_PROMPT)
+
+PersonScore = create_model(
+    "PersonScore", person=(str, Field(description="The person's label, e.g. P1")),
+    **{name: (field.annotation, field) for name, field in LLMScore.model_fields.items()})
+
+
+class BatchScores(BaseModel):
+    scores: list[PersonScore] = Field(description="One entry per person")  # type: ignore[valid-type]
+
+
+def _person_block(label: str, profile: UserProfile, feedback: list[dict] | None, notes: list[str] | None) -> str:
+    return (f"===== {label} =====\nPROFILE:\n{profile.model_dump_json(indent=2)}\n"
+            + ("NOTES ABOUT THE PERSON:\n" + "\n".join(f"- {n}" for n in notes) + "\n" if notes else "")
+            + (f"RECENT FEEDBACK (newest first):\n{format_feedback(feedback)}\n" if feedback else ""))
+
+
+async def llm_score_many(opp: OpportunityData, people: list[tuple]) -> list[LLMScore]:
+    """people = [(profile, feedback, notes), ...] -> one LLMScore each, in the same order.
+    One Gemini call per BATCH_SIZE people, chunks in parallel (a single person uses llm_score)."""
+    chunks = [people[start:start + BATCH_SIZE] for start in range(0, len(people), BATCH_SIZE)]
+    scored = await asyncio.gather(*(_score_chunk(opp, chunk) for chunk in chunks))  # the limiter paces them
+    return [score for chunk in scored for score in chunk]
+
+
+async def _score_chunk(opp: OpportunityData, chunk: list[tuple]) -> list[LLMScore]:
+    """One batch call for up to BATCH_SIZE people; anyone missing from the answer is scored alone."""
+    if len(chunk) == 1:
+        return [await llm_score(opp, *chunk[0])]
+    labels = [f"P{i + 1}" for i in range(len(chunk))]
+    user_text = (f"Today's date: {date.today().isoformat()}\n\n"
+                 f"OPPORTUNITY:\n{opp.model_dump_json(indent=2)}\n\n"
+                 + "\n".join(_person_block(label, *person) for label, person in zip(labels, chunk)))
+    by_label: dict[str, LLMScore] = {}
+    try:
+        batch = await generate_structured(BATCH_PROMPT, user_text, BatchScores)
+        for s in batch.scores:
+            if s.person in labels and s.person not in by_label:
+                by_label[s.person] = LLMScore(**s.model_dump(exclude={"person"}))
+    except Exception as exc:  # bad/partial answer: fall back to one call each below
+        logger.warning("Batch scoring of %d people failed (%s: %s); scoring them one by one",
+                       len(chunk), type(exc).__name__, exc)
+    return [by_label.get(label) or await llm_score(opp, *person) for label, person in zip(labels, chunk)]
+
+
 # ---------------------------------------------------------------- entry point
 
 
@@ -416,15 +475,46 @@ async def match_opportunity(opp: OpportunityData, profile: UserProfile, feedback
     opportunity_id; web_check=False skips it). The final score/action come from decide()."""
     failures = hard_filter(opp, profile)
     if failures:
-        return MatchResult(
-            opportunity_title=opp.title,
-            passed_hard_filters=False,
-            filter_failures=failures,
-            match_explanation="Rejected by hard filters: " + "; ".join(failures),
-            action="not_for_you",
-        )
-
+        return _rejected(opp, failures)
     score = await llm_score(opp, profile, feedback, notes)
+    return await _finish(opp, profile, score, raw_text, opportunity_id, web_check)
+
+
+def _rejected(opp: OpportunityData, failures: list[str]) -> MatchResult:
+    return MatchResult(
+        opportunity_title=opp.title,
+        passed_hard_filters=False,
+        filter_failures=failures,
+        match_explanation="Rejected by hard filters: " + "; ".join(failures),
+        action="not_for_you",
+    )
+
+
+async def match_many(opp: OpportunityData, people: list[tuple], *, raw_text: str | None = None,
+                     opportunity_id: int | None = None, web_check: bool = True) -> list[MatchResult]:
+    """match_opportunity for several users at once (a new post for every subscriber): same hard filters,
+    official-page check and decide(), but the LLM scoring is batched (llm_score_many). people =
+    [(profile, feedback, notes), ...]; results in the same order."""
+    results: list[MatchResult | None] = [None] * len(people)
+    passing = []
+    for i, (profile, _, _) in enumerate(people):
+        failures = hard_filter(opp, profile)
+        if failures:
+            results[i] = _rejected(opp, failures)
+        else:
+            passing.append(i)
+    if passing:
+        scores = await llm_score_many(opp, [people[i] for i in passing])
+        finished = await asyncio.gather(*(_finish(opp, people[i][0], score, raw_text, opportunity_id, web_check)
+                                          for i, score in zip(passing, scores)))
+        for i, match in zip(passing, finished):
+            results[i] = match
+    return results  # type: ignore[return-value]
+
+
+async def _finish(opp: OpportunityData, profile: UserProfile, score: LLMScore, raw_text: str | None,
+                  opportunity_id: int | None, web_check: bool) -> MatchResult:
+    """From the LLM score to the final MatchResult: post-based verdict, official page, decide()."""
     (verdict, reason), source, quote = post_verdict(score, profile, opp), None, None
     # Every post that fits gets its official page read, "eligible" ones too: "nothing in the post excludes
     # you" isn't verified (eval: CaCTuS said "open to international students"; the page required

@@ -212,6 +212,15 @@ CREATE TABLE IF NOT EXISTS notification_pause (
     until   DATE
 );
 
+-- /feedback. Anonymous feedback is stored with user_id and name NULL: nothing links it to a person.
+CREATE TABLE IF NOT EXISTS feedback (
+    id         INTEGER PRIMARY KEY,
+    user_id    TEXT,
+    name       TEXT,
+    text       TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS held_notifications (
     user_id          TEXT,
     opportunity_id   INTEGER REFERENCES opportunities(id),
@@ -245,7 +254,9 @@ def _db_path() -> str:
 
 @asynccontextmanager
 async def _connect():
-    async with aiosqlite.connect(_db_path()) as db:
+    # timeout = busy timeout: with many users at once, a write waits up to 15 s for another one to finish
+    # instead of failing with "database is locked" (WAL, set in init_db, lets reads run during writes).
+    async with aiosqlite.connect(_db_path(), timeout=15) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")  # SQLite doesn't enforce REFERENCES without this
         yield db
@@ -269,6 +280,7 @@ MATCH_RESULT_COLUMNS = (("fit_score", "INTEGER"), ("eligibility", "TEXT"), ("eli
 
 async def init_db() -> None:
     async with _connect() as db:
+        await db.execute("PRAGMA journal_mode = WAL")  # stored in the file: readers don't block writers
         await db.executescript(SCHEMA)
         async with db.execute("PRAGMA table_info(match_results)") as cur:
             existing = {row["name"] for row in await cur.fetchall()}
@@ -1190,3 +1202,20 @@ async def take_held(user_id: str) -> list[dict]:
         await db.execute("DELETE FROM held_notifications WHERE user_id = ?", (user_id,))
         await db.commit()
     return rows
+
+
+# ---------------------------------------------------------------- feedback (/feedback)
+
+
+async def add_feedback(text: str, user_id: str | None = None, name: str | None = None) -> int:
+    """user_id/name None = anonymous (nothing stored that identifies the sender)."""
+    async with _connect() as db:
+        cur = await db.execute("INSERT INTO feedback (user_id, name, text) VALUES (?, ?, ?)", (user_id, name, text))
+        await db.commit()
+        return cur.lastrowid
+
+
+async def recent_feedback(limit: int = 20) -> list[dict]:
+    async with _connect() as db:
+        async with db.execute("SELECT * FROM feedback ORDER BY id DESC LIMIT ?", (limit,)) as cur:
+            return [dict(r) for r in await cur.fetchall()]
