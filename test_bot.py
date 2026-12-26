@@ -1882,6 +1882,93 @@ async def test_feedback() -> None:
               listing.index("please add Russian") < listing.index("the deadlines") and "anonymous" in listing)
 
 
+async def test_invite_delete_stats() -> None:
+    import tools
+    print("\n===== 24. Invite link, /deletemydata, /stats =====")
+    owner, newcomer = 424242, 535353
+
+    def ctx_with(code, allowed=None):
+        ctx = make_context()
+        ctx.application.bot_data["allowed_users"] = set(allowed if allowed is not None else {owner})
+        ctx.application.bot_data["invite_code"] = code
+        return ctx
+
+    ctx = ctx_with("tryme")
+    update = make_update("/start")
+    update.effective_user.id = newcomer
+    await bot.start(update, ctx)
+    check("not invited -> 'invite-only' reply, no profile questions", "invite-only" in update.message.last_reply())
+
+    update = make_update("/start wrongcode")
+    update.effective_user.id = newcomer
+    ctx.args = ["wrongcode"]
+    await bot.start(update, ctx)
+    check("a wrong invite code -> still refused", newcomer not in ctx.application.bot_data["allowed_users"])
+
+    update = make_update("/start tryme")
+    update.effective_user.id = newcomer
+    ctx.args = ["tryme"]
+    state = await bot.start(update, ctx)
+    reply = update.message.last_reply()
+    check("invite link (/start tryme) -> let in, profile questions start", state == bot.EDUCATION
+          and newcomer in ctx.application.bot_data["allowed_users"] and "1/7" in reply)
+    check("the welcome message mentions /deletemydata", "/deletemydata" in reply)
+    check("joining is remembered (kept after a restart / a new code)", newcomer in await db.invited_user_ids())
+    check("no allowlist and no invite code -> open bot as before",
+          bot._allowed(make_update("hi"), ctx_with(None, allowed=set())))
+
+    # some data for the newcomer, then /deletemydata
+    uid = str(newcomer)
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+    await db.add_channel(uid, "@EduGrandsUz")
+    await tools.remember(uid, "Prefers online programs")
+    await db.add_chat_message(uid, "user", "hello")
+    await db.add_feedback("named feedback", uid, "New Person")
+    await db.add_feedback("anonymous feedback")
+    stats_before = await db.usage_stats(7)
+
+    update = make_update("/deletemydata")
+    update.effective_user.id = newcomer
+    await bot.deletemydata_cmd(update, ctx)
+    check("/deletemydata asks for confirmation first", "can't be undone" in update.message.last_reply())
+    press = make_update(callback_data="del:no")
+    press.callback_query.from_user = SimpleNamespace(id=newcomer)
+    await bot.button(press, ctx)
+    check("Cancel -> nothing deleted", await db.get_user_profile(uid) is not None)
+    press = make_update(callback_data="del:yes")
+    press.callback_query.from_user = SimpleNamespace(id=newcomer)
+    press.effective_user.id = newcomer
+    await bot.button(press, ctx)
+    leftovers = {t: n for t in db.USER_TABLES if (n := await count_rows(t, uid))}
+    check("Yes -> every table with their data is empty for them", leftovers == {})
+    check("...anonymous feedback stays (it isn't linked to anyone)",
+          any(f["text"] == "anonymous feedback" for f in await db.recent_feedback(50)))
+    check("...invite access removed too: they need the link again", newcomer not in ctx.application.bot_data["allowed_users"]
+          and "invite link" in press.callback_query.edit_message_text.await_args.args[0])
+
+    # /stats: owner only, numbers without names
+    with patch.dict(os.environ, {"TELEGRAM_OWNER_ID": str(owner)}):
+        update = make_update("/stats")
+        await bot.stats_cmd(update, make_context())
+        check("/stats from a non-owner -> no answer", update.message.reply_text.await_count == 0)
+        update = make_update("/stats")
+        update.effective_user.id = owner
+        await bot.stats_cmd(update, make_context())
+        text = update.message.last_reply()
+        check("/stats for the owner: totals + per-user lines, no names or ids",
+              "Users:" in text and "Saved:" in text and "Per user" in text and "New Person" not in text
+              and str(newcomer) not in text)
+    check("usage_stats counted the newcomer while they existed", stats_before["users"] >= 1 and stats_before["active"] >= 1)
+
+
+async def count_rows(table: str, user_id: str) -> int:
+    import aiosqlite
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        async with conn.execute(f"SELECT COUNT(*) FROM {table} WHERE user_id = ?", (user_id,)) as cur:
+            return (await cur.fetchone())[0]
+
+
 async def main() -> None:
     await db.init_db()
     await test_start_flow()
@@ -1911,6 +1998,7 @@ async def main() -> None:
     await test_memory_remove()
     await test_load()
     await test_feedback()
+    await test_invite_delete_stats()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

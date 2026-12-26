@@ -27,6 +27,7 @@ def _settings() -> dict:
         "phone": os.environ.get("TELEGRAM_PHONE"),
         "threshold": int(os.environ.get("NOTIFICATION_THRESHOLD", "60")),
         "allowed": allowed,
+        "invite_code": os.environ.get("INVITE_CODE", "").strip() or None,
     }
 
 
@@ -34,11 +35,13 @@ async def main() -> None:
     logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # PTB polls constantly; keep the log readable
     settings = _settings()
-    if not settings["allowed"]:
-        logging.warning("TELEGRAM_ALLOWED_USERS is empty: anyone who finds the bot can use it")
+    if not settings["allowed"] and not settings["invite_code"]:
+        logging.warning("TELEGRAM_ALLOWED_USERS and INVITE_CODE are empty: anyone who finds the bot can use it")
 
     await db.init_db()
-    app = build_application(settings["token"], settings["allowed"])
+    # people who joined with the invite link earlier keep access (even if INVITE_CODE changed since)
+    allowed = settings["allowed"] | await db.invited_user_ids()
+    app = build_application(settings["token"], allowed, settings["invite_code"])
     monitor = ChannelMonitor(
         settings["api_id"], settings["api_hash"], settings["phone"],
         notify=partial(send_notification, app.bot), threshold=settings["threshold"],

@@ -212,6 +212,13 @@ CREATE TABLE IF NOT EXISTS notification_pause (
     until   DATE
 );
 
+-- People who joined with the invite link (t.me/<bot>?start=<INVITE_CODE>): allowed even when
+-- TELEGRAM_ALLOWED_USERS doesn't list them. Changing the code stops NEW joins, these stay.
+CREATE TABLE IF NOT EXISTS invited_users (
+    user_id   TEXT PRIMARY KEY,
+    joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 -- /feedback. Anonymous feedback is stored with user_id and name NULL: nothing links it to a person.
 CREATE TABLE IF NOT EXISTS feedback (
     id         INTEGER PRIMARY KEY,
@@ -1219,3 +1226,78 @@ async def recent_feedback(limit: int = 20) -> list[dict]:
     async with _connect() as db:
         async with db.execute("SELECT * FROM feedback ORDER BY id DESC LIMIT ?", (limit,)) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+
+# ---------------------------------------------------------------- invite link, /deletemydata, /stats
+
+
+async def add_invited(user_id: str) -> None:
+    async with _connect() as db:
+        await db.execute("INSERT INTO invited_users (user_id) VALUES (?) ON CONFLICT DO NOTHING", (user_id,))
+        await db.commit()
+
+
+async def invited_user_ids() -> set[int]:
+    async with _connect() as db:
+        async with db.execute("SELECT user_id FROM invited_users") as cur:
+            return {int(r["user_id"]) for r in await cur.fetchall() if str(r["user_id"]).lstrip("-").isdigit()}
+
+
+# Every table with a user's own data (opportunities, embeddings, eligibility_checks and channel_progress
+# are shared/public: no user in them). Anonymous feedback has no user_id, so it can't be (and isn't) found.
+USER_TABLES = ("match_results", "user_actions", "notifications", "interaction_events", "chat_messages", "reminders",
+               "user_memories", "digest_settings", "learning_state", "learned_rejected", "monitored_channels",
+               "notification_pause", "held_notifications", "feedback", "invited_users", "user_profiles")
+
+
+async def delete_user_data(user_id: str) -> dict[str, int]:
+    """/deletemydata: remove everything stored about this user, in one transaction. Rows deleted per table."""
+    deleted = {}
+    async with _connect() as db:
+        for table in USER_TABLES:
+            cur = await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+            deleted[table] = cur.rowcount
+        await db.commit()
+    return deleted
+
+
+async def usage_stats(days: int = 7) -> dict:
+    """/stats (owner): totals and per-user activity, no names or ids (users are numbered by join order)."""
+    since = f"-{days} days"
+    async with _connect() as db:
+        async def one(sql: str, params=()):
+            async with db.execute(sql, params) as cur:
+                row = await cur.fetchone()
+                return row[0] if row else 0
+
+        totals = {
+            "users": await one("SELECT COUNT(*) FROM user_profiles"),
+            "joined": await one("SELECT COUNT(*) FROM user_profiles WHERE created_at >= datetime('now', ?)", (since,)),
+            "active": await one(
+                "SELECT COUNT(DISTINCT user_id) FROM (SELECT user_id, created_at FROM chat_messages WHERE role = 'user' "
+                "UNION ALL SELECT user_id, created_at FROM user_actions "
+                "UNION ALL SELECT user_id, created_at FROM interaction_events) WHERE created_at >= datetime('now', ?)",
+                (since,)),
+            "notified": await one("SELECT COUNT(*) FROM notifications WHERE created_at >= datetime('now', ?)", (since,)),
+            "feedback": await one("SELECT COUNT(*) FROM feedback WHERE created_at >= datetime('now', ?)", (since,)),
+        }
+        for action in ("saved", "applied", "dismissed"):
+            totals[action] = await one("SELECT COUNT(*) FROM user_actions WHERE action = ? AND created_at >= datetime('now', ?)",
+                                       (action, since))
+        async with db.execute(
+            """
+            SELECT p.created_at AS joined,
+                   (SELECT COUNT(*) FROM monitored_channels c WHERE c.user_id = p.user_id) AS channels,
+                   (SELECT COUNT(*) FROM notifications n WHERE n.user_id = p.user_id) AS notified,
+                   (SELECT COUNT(*) FROM user_actions a WHERE a.user_id = p.user_id AND a.action = 'saved') AS saved,
+                   (SELECT COUNT(*) FROM user_actions a WHERE a.user_id = p.user_id AND a.action = 'applied') AS applied,
+                   (SELECT COUNT(*) FROM chat_messages m WHERE m.user_id = p.user_id AND m.role = 'user') AS messages,
+                   (SELECT MAX(t) FROM (SELECT MAX(created_at) AS t FROM chat_messages WHERE user_id = p.user_id
+                                        UNION ALL SELECT MAX(created_at) FROM user_actions WHERE user_id = p.user_id
+                                        UNION ALL SELECT MAX(created_at) FROM interaction_events WHERE user_id = p.user_id))
+                       AS last_active
+            FROM user_profiles p ORDER BY p.created_at
+            """
+        ) as cur:
+            users = [dict(r) for r in await cur.fetchall()]
+    return {"days": days, **totals, "per_user": users}

@@ -59,9 +59,12 @@ def _uid(update: Update) -> str:
 
 
 def _allowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """If TELEGRAM_ALLOWED_USERS is set, only those Telegram ids may use the bot."""
-    allowed = context.application.bot_data.get("allowed_users")
-    return not allowed or update.effective_user.id in allowed
+    """Open to everyone unless TELEGRAM_ALLOWED_USERS or INVITE_CODE is set; then only the listed ids
+    and people who joined with the invite link (both in bot_data["allowed_users"])."""
+    data = context.application.bot_data
+    allowed = data.get("allowed_users") or set()
+    restricted = bool(allowed) or bool(data.get("invite_code"))
+    return not restricted or update.effective_user.id in allowed
 
 
 def to_html(text: str) -> str:
@@ -175,18 +178,28 @@ def format_score(result: dict) -> str:
 # ---------------------------------------------------------------- /start: profile setup
 
 
+PRIVACY_NOTE = "You can delete all your data anytime with /deletemydata."
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    code = context.application.bot_data.get("invite_code")
+    if code and context.args and context.args[0] == code and not _allowed(update, context):
+        # Opened the invite link (t.me/<bot>?start=<code>): let them in from now on.
+        await db.add_invited(_uid(update))
+        context.application.bot_data.setdefault("allowed_users", set()).add(update.effective_user.id)
+        logger.info("A new user joined with the invite link")
     if not _allowed(update, context):
         # Tell them their own id (harmless: it's theirs) so they can send it to the owner to be added.
         logger.info("Not allowed: Telegram id %s tried /start", update.effective_user.id)
         await update.message.reply_text(
-            f"Sorry, this is a private bot. Your Telegram ID is {update.effective_user.id}: "
-            "send it to the bot's owner if you'd like access.")
+            "Sorry, this bot is invite-only for now: open it with the invite link you were given. "
+            f"(Or send your Telegram ID, {update.effective_user.id}, to the bot's owner.)")
         return ConversationHandler.END
     context.user_data["profile"] = {}
     keyboard = [["high school", "gap year"], ["undergraduate", "masters"], ["phd", "working"]]
     await update.message.reply_text(
         "Hi! I watch opportunity channels and send you the posts that fit you.\n\n"
+        f"{PRIVACY_NOTE}\n\n"
         "Let's set up your profile (7 questions, /cancel to stop).\n\n"
         "1/7 What's your education level?",
         reply_markup=ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True),
@@ -618,11 +631,66 @@ async def feedbacks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text(chunk)
 
 
+async def deletemydata_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Asks for confirmation first (del:yes / del:no): deleting can't be undone."""
+    if not _allowed(update, context):
+        return
+    await update.message.reply_text(
+        "This permanently deletes everything I store about you: your profile, channels, saved and dismissed "
+        "opportunities, notifications, reminders, memory notes, chat history and feedback sent with your name. "
+        "It can't be undone. Delete everything?",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Yes, delete everything", callback_data="del:yes"),
+                                            InlineKeyboardButton("Cancel", callback_data="del:no")]]))
+
+
+async def _delete_my_data(query, context: ContextTypes.DEFAULT_TYPE, answer: str) -> None:
+    if answer != "yes":
+        await query.edit_message_text("Nothing was deleted.")
+        return
+    user_id = query.from_user.id
+    deleted = await db.delete_user_data(str(user_id))
+    context.user_data.clear()  # in-memory /start answers, feedback draft
+    logger.info("A user deleted their data (%d rows)", sum(deleted.values()))
+    still_allowed = user_id in (_env_allowed_ids())
+    if not still_allowed:  # their invite record is gone too
+        context.application.bot_data.get("allowed_users", set()).discard(user_id)
+    await query.edit_message_text(
+        "Done: everything I stored about you is deleted. "
+        + ("Send /start to begin again." if still_allowed
+           else "To use the bot again, open the invite link and send /start."))
+
+
+def _env_allowed_ids() -> set[int]:
+    return {int(x) for x in os.environ.get("TELEGRAM_ALLOWED_USERS", "").replace(" ", "").split(",")
+            if x.lstrip("-").isdigit()}
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner only: is anyone actually using it? Totals for the last 7 days + one line per user (no names)."""
+    if update.effective_user is None or update.effective_user.id != _owner_id():
+        return
+    s = await db.usage_stats(7)
+    lines = [
+        f"📊 Last {s['days']} days",
+        f"Users: {s['users']} total, {s['joined']} new, {s['active']} active",
+        f"Notifications sent: {s['notified']}",
+        f"Saved: {s['saved']} · Applied: {s['applied']} · Dismissed: {s['dismissed']}",
+        f"Feedback: {s['feedback']} (see /feedbacks)",
+        "",
+        "Per user (by join date; all time): joined · channels · notified · saved · applied · messages · last active",
+    ]
+    for i, u in enumerate(s["per_user"], 1):
+        lines.append(f"{i}. {str(u['joined'])[:10]} · {u['channels']} ch · {u['notified']} notif · {u['saved']} saved · "
+                     f"{u['applied']} applied · {u['messages']} msgs · {str(u['last_active'] or '-')[:10]}")
+    for chunk in _chunks("\n".join(lines)):
+        await update.message.reply_text(chunk)
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/start - set up your profile\n/channels - channels I monitor for you\n/saved - your saved "
         "opportunities\n/deadlines [days] - upcoming deadlines (default 7)\n/reminders - scheduled reminders"
-        "\n/digest - your weekly digest, now\n/pause, /resume - stop / restart my messages\n/memory - what I remember about you\n/feedback - tell the developer what you think (with your name or anonymously)\n\nOr just write to me in Uzbek, Russian or English, e.g. "
+        "\n/digest - your weekly digest, now\n/pause, /resume - stop / restart my messages\n/memory - what I remember about you\n/feedback - tell the developer what you think (with your name or anonymously)\n/deletemydata - delete everything I store about you\n\nOr just write to me in Uzbek, Russian or English, e.g. "
         "\"remind me about #26 on Friday\"."
     )
 
@@ -706,6 +774,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("Reminder cancelled" if cancelled else "Already sent or cancelled")
         text, markup = await _reminders_view(user_id)
         await query.edit_message_text(text, reply_markup=markup, disable_web_page_preview=True)
+    elif kind == "del":
+        await query.answer()
+        await _delete_my_data(query, context, value)
     elif kind == "fb":
         await query.answer()
         await _send_feedback(query, context, value)
@@ -749,25 +820,25 @@ async def send_notification(bot, user_id: str, post_text: str, post_entities: li
 # The menu Telegram shows when the user types "/". Telegram picks the description list matching the
 # user's app language (language_code); None = the default for every other language.
 COMMANDS = ("start", "channels", "saved", "deadlines", "reminders", "digest", "pause", "resume", "memory", "feedback",
-            "help", "cancel")
+            "deletemydata", "help", "cancel")
 COMMAND_DESCRIPTIONS = {
     None: ("Set up or redo your profile", "Channels I monitor for you (add / remove)",
            "Your saved opportunities", "Saved deadlines coming up (e.g. /deadlines 30)",
            "Your scheduled reminders", "Your weekly digest, now",
            "Stop my messages for now", "Start my messages again", "What I remember about you",
-           "Tell the developer what you think", "How to use this bot",
+           "Tell the developer what you think", "Delete everything I store about you", "How to use this bot",
            "Stop the profile setup"),
     "uz": ("Profilni sozlash yoki qayta to'ldirish", "Kuzatiladigan kanallar (qo'shish / o'chirish)",
            "Saqlangan imkoniyatlar", "Yaqinlashayotgan dedlaynlar (masalan /deadlines 30)",
            "Rejalashtirilgan eslatmalar", "Haftalik dayjest, hozir",
            "Xabarlarni vaqtincha to'xtatish", "Xabarlarni qayta yoqish", "Siz haqingizda nimalarni eslab qolganim",
-           "Fikr-mulohaza yuborish", "Botdan foydalanish",
+           "Fikr-mulohaza yuborish", "Men saqlagan barcha ma'lumotlaringizni o'chirish", "Botdan foydalanish",
            "Profil sozlashni to'xtatish"),
     "ru": ("Настроить или заново заполнить профиль", "Каналы, которые я отслеживаю (добавить / удалить)",
            "Сохранённые возможности", "Ближайшие дедлайны (например /deadlines 30)",
            "Запланированные напоминания", "Еженедельная сводка сейчас",
            "Приостановить сообщения", "Снова присылать сообщения", "Что я о вас помню",
-           "Отправить отзыв разработчику", "Как пользоваться ботом",
+           "Отправить отзыв разработчику", "Удалить все мои данные", "Как пользоваться ботом",
            "Остановить настройку профиля"),
 }
 
@@ -829,13 +900,14 @@ class PerUserProcessor(BaseUpdateProcessor):
         pass
 
 
-def build_application(token: str, allowed_users: set[int] | None = None) -> Application:
+def build_application(token: str, allowed_users: set[int] | None = None, invite_code: str | None = None) -> Application:
     app = (Application.builder().token(token)
            .request(_telegram_request(pool_size=256))  # PTB's default pool size
            .get_updates_request(_telegram_request(pool_size=1))  # polling uses one connection
            .concurrent_updates(PerUserProcessor(UPDATE_CONCURRENCY))
            .build())
-    app.bot_data["allowed_users"] = allowed_users or set()
+    app.bot_data["allowed_users"] = set(allowed_users or set())
+    app.bot_data["invite_code"] = invite_code or None
     app.add_error_handler(on_error)
 
     # UpdateType.MESSAGE: new messages only. Without it, an EDITED message also reaches these
@@ -865,6 +937,8 @@ def build_application(token: str, allowed_users: set[int] | None = None) -> Appl
     app.add_handler(CommandHandler("resume", resume_cmd))
     app.add_handler(CommandHandler("feedback", feedback_cmd))
     app.add_handler(CommandHandler("feedbacks", feedbacks_cmd))  # owner only
+    app.add_handler(CommandHandler("stats", stats_cmd))  # owner only
+    app.add_handler(CommandHandler("deletemydata", deletemydata_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(MessageHandler(ADD_CHANNEL & text_only, add_channel_msg))
