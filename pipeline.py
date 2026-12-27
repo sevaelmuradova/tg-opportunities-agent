@@ -4,6 +4,7 @@ import logging
 from db import (earlier_versions, get_feedback_examples, get_memories, get_opportunity_by_raw_text, get_user_profile,
                 latest_action, record_action, store_match_result, store_opportunity)
 from extract import extract_opportunity
+from gemini import usage as gemini_usage
 from matcher import match_many, match_opportunity
 from models import OpportunityData
 from prefilter import likely_opportunity
@@ -48,7 +49,8 @@ async def extract_or_reuse(text: str, source_channel: str | None, post_date=None
         logger.info("Pre-filter: skipped a post from %s (no opportunity words or links)", source_channel)
         opportunity = skipped_post(text, source_channel)
         return await store_opportunity(opportunity, text, source_channel), opportunity
-    opportunity = await extract_opportunity(text, post_date)  # post_date: year-less dates resolve from it
+    with gemini_usage("extract", []):  # serves every subscriber: no user in particular
+        opportunity = await extract_opportunity(text, post_date)  # post_date: year-less dates resolve from it
     opportunity = opportunity.model_copy(update={"source_channel": source_channel})
     return await store_opportunity(opportunity, text, source_channel), opportunity
 
@@ -62,7 +64,8 @@ async def process_post(text: str, source_channel: str | None, user_id: str, post
 
     opportunity_id, opportunity = await extract_or_reuse(text, source_channel, post_date)
     feedback, notes = await _learning_inputs(user_id, opportunity_id)
-    match = await match_opportunity(opportunity, profile, feedback, notes, raw_text=text, opportunity_id=opportunity_id)
+    with gemini_usage("score", [user_id]):
+        match = await match_opportunity(opportunity, profile, feedback, notes, raw_text=text, opportunity_id=opportunity_id)
     return await _store(user_id, opportunity_id, opportunity, match)
 
 
@@ -83,7 +86,8 @@ async def process_post_many(text: str, source_channel: str | None, user_ids: lis
     for u in ready:
         feedback, notes = await _learning_inputs(u, opportunity_id)
         people.append((profiles[u], feedback, notes))
-    matches = await match_many(opportunity, people, raw_text=text, opportunity_id=opportunity_id)
+    with gemini_usage("score", ready):  # batched: each call's cost is shared by these users in /stats
+        matches = await match_many(opportunity, people, raw_text=text, opportunity_id=opportunity_id)
     for u, match in zip(ready, matches):
         try:
             out[u] = await _store(u, opportunity_id, opportunity, match)

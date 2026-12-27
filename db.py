@@ -5,6 +5,7 @@ It is read on every connection, so tests can point it at a temp file.
 List fields are stored as JSON arrays in TEXT columns; dates as ISO 'YYYY-MM-DD' text.
 """
 import json
+import random
 import re
 import os
 from contextlib import asynccontextmanager
@@ -217,6 +218,28 @@ CREATE TABLE IF NOT EXISTS notification_pause (
 CREATE TABLE IF NOT EXISTS invited_users (
     user_id   TEXT PRIMARY KEY,
     joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Every Gemini request attempt (gemini.post_with_retries), for /stats: how much the bot uses, for whom,
+-- how often Google rate-limits it (status 429), and tokens (what paid usage is billed by). users = the
+-- Telegram ids the call served, comma-separated (a batch scoring call serves up to 8; a post extraction
+-- serves nobody in particular: empty). Rows older than 90 days are pruned.
+CREATE TABLE IF NOT EXISTS gemini_calls (
+    id            INTEGER PRIMARY KEY,
+    at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    purpose       TEXT,
+    model         TEXT,
+    status        INTEGER,
+    users         TEXT,
+    input_tokens  INTEGER,
+    output_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS gemini_calls_at ON gemini_calls (at);
+
+-- The one "you haven't added any channels yet" reminder per user (reminders.send_channel_nudges).
+CREATE TABLE IF NOT EXISTS channel_nudges (
+    user_id TEXT PRIMARY KEY,
+    sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 -- /feedback. Anonymous feedback is stored with user_id and name NULL: nothing links it to a person.
@@ -1247,7 +1270,7 @@ async def invited_user_ids() -> set[int]:
 # are shared/public: no user in them). Anonymous feedback has no user_id, so it can't be (and isn't) found.
 USER_TABLES = ("match_results", "user_actions", "notifications", "interaction_events", "chat_messages", "reminders",
                "user_memories", "digest_settings", "learning_state", "learned_rejected", "monitored_channels",
-               "notification_pause", "held_notifications", "feedback", "invited_users", "user_profiles")
+               "notification_pause", "held_notifications", "feedback", "invited_users", "channel_nudges", "user_profiles")
 
 
 async def delete_user_data(user_id: str) -> dict[str, int]:
@@ -1257,12 +1280,18 @@ async def delete_user_data(user_id: str) -> dict[str, int]:
         for table in USER_TABLES:
             cur = await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
             deleted[table] = cur.rowcount
+        # usage counts stay (they're the bot's own costs), but without this user's id
+        cur = await db.execute(
+            "UPDATE gemini_calls SET users = TRIM(REPLACE(',' || users || ',', ',' || ? || ',', ','), ',') "
+            "WHERE ',' || users || ',' LIKE '%,' || ? || ',%'", (user_id, user_id))
+        deleted["gemini_calls (id removed)"] = cur.rowcount
         await db.commit()
     return deleted
 
 
 async def usage_stats(days: int = 7) -> dict:
-    """/stats (owner): totals and per-user activity, no names or ids (users are numbered by join order)."""
+    """/stats (owner): totals and per-user activity. per_user rows carry user_id for joining with
+    gemini_usage(); /stats never displays it (users are numbered by join order)."""
     since = f"-{days} days"
     async with _connect() as db:
         async def one(sql: str, params=()):
@@ -1286,11 +1315,13 @@ async def usage_stats(days: int = 7) -> dict:
                                        (action, since))
         async with db.execute(
             """
-            SELECT p.created_at AS joined,
+            SELECT p.user_id, p.created_at AS joined,
                    (SELECT COUNT(*) FROM monitored_channels c WHERE c.user_id = p.user_id) AS channels,
                    (SELECT COUNT(*) FROM notifications n WHERE n.user_id = p.user_id) AS notified,
                    (SELECT COUNT(*) FROM user_actions a WHERE a.user_id = p.user_id AND a.action = 'saved') AS saved,
                    (SELECT COUNT(*) FROM user_actions a WHERE a.user_id = p.user_id AND a.action = 'applied') AS applied,
+                   (SELECT COUNT(*) FROM user_actions a WHERE a.user_id = p.user_id) AS taps,
+                   (SELECT COUNT(*) FROM interaction_events e WHERE e.user_id = p.user_id) AS details,
                    (SELECT COUNT(*) FROM chat_messages m WHERE m.user_id = p.user_id AND m.role = 'user') AS messages,
                    (SELECT MAX(t) FROM (SELECT MAX(created_at) AS t FROM chat_messages WHERE user_id = p.user_id
                                         UNION ALL SELECT MAX(created_at) FROM user_actions WHERE user_id = p.user_id
@@ -1301,3 +1332,83 @@ async def usage_stats(days: int = 7) -> dict:
         ) as cur:
             users = [dict(r) for r in await cur.fetchall()]
     return {"days": days, **totals, "per_user": users}
+
+
+async def users_without_channels(min_hours: int = 24) -> list[str]:
+    """Set up at least `min_hours` ago, still no channel, and not reminded yet (channel_nudges)."""
+    async with _connect() as db:
+        async with db.execute(
+            """
+            SELECT p.user_id FROM user_profiles p
+            WHERE p.created_at <= datetime('now', ?)
+              AND NOT EXISTS (SELECT 1 FROM monitored_channels c WHERE c.user_id = p.user_id)
+              AND NOT EXISTS (SELECT 1 FROM channel_nudges n WHERE n.user_id = p.user_id)
+            """,
+            (f"-{min_hours} hours",),
+        ) as cur:
+            return [r["user_id"] for r in await cur.fetchall()]
+
+
+async def claim_channel_nudge(user_id: str) -> bool:
+    async with _connect() as db:
+        cur = await db.execute("INSERT INTO channel_nudges (user_id) VALUES (?) ON CONFLICT DO NOTHING", (user_id,))
+        await db.commit()
+        return cur.rowcount == 1
+
+
+async def release_channel_nudge(user_id: str) -> None:
+    async with _connect() as db:
+        await db.execute("DELETE FROM channel_nudges WHERE user_id = ?", (user_id,))
+        await db.commit()
+
+
+# ---------------------------------------------------------------- Gemini usage (/stats)
+
+
+async def record_gemini_call(purpose: str, model: str, status: int, users: list[str],
+                             input_tokens: int | None, output_tokens: int | None) -> None:
+    async with _connect() as db:
+        await db.execute(
+            "INSERT INTO gemini_calls (purpose, model, status, users, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)",
+            (purpose, model, status, ",".join(users), input_tokens, output_tokens),
+        )
+        if random.random() < 0.02:  # now and then: keep 90 days
+            await db.execute("DELETE FROM gemini_calls WHERE at < datetime('now', '-90 days')")
+        await db.commit()
+
+
+async def gemini_usage(days: int = 7) -> dict:
+    """Totals for the last `days` days + per-user shares (a call serving n users counts 1/n for each)."""
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT date(at) AS day, purpose, status, users, input_tokens, output_tokens FROM gemini_calls "
+            "WHERE at >= datetime('now', ?)", (f"-{days} days",)
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+    ok = [r for r in rows if r["status"] == 200]
+    today = date.today().isoformat()  # (SQLite's date(at) is UTC; close enough for a daily count)
+    per_user: dict[str, float] = {}
+    for r in ok:
+        users = [u for u in (r["users"] or "").split(",") if u]
+        for u in users:
+            per_user[u] = per_user.get(u, 0) + 1 / len(users)
+    by_purpose: dict[str, int] = {}
+    for r in ok:
+        by_purpose[r["purpose"]] = by_purpose.get(r["purpose"], 0) + 1
+    by_day: dict[str, int] = {}
+    for r in ok:
+        by_day[r["day"]] = by_day.get(r["day"], 0) + 1
+    return {
+        "days": days,
+        "calls": len(ok),
+        "today": sum(1 for r in ok if r["day"] == today),
+        "busiest_day": max(by_day.values(), default=0),
+        "rate_limited": sum(1 for r in rows if r["status"] == 429),
+        "rate_limited_today": sum(1 for r in rows if r["status"] == 429 and r["day"] == today),
+        "failed": sum(1 for r in rows if r["status"] not in (200, 429)),
+        "input_tokens": sum(r["input_tokens"] or 0 for r in ok),
+        "output_tokens": sum(r["output_tokens"] or 0 for r in ok),
+        "by_purpose": dict(sorted(by_purpose.items(), key=lambda kv: -kv[1])),
+        "shared": sum(1 for r in ok if not r["users"]),
+        "per_user": per_user,
+    }

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from pydantic import BaseModel, Field
 
 import db
-from gemini import generate_structured
+from gemini import generate_structured, usage as gemini_usage
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +129,8 @@ async def weekly_update(user_id: str, default_threshold: int) -> dict:
     notes, counted = None, len(feedback)
     if state["feedback_count"] != len(feedback):  # new decisions since the last run
         try:
-            notes = await refresh_preferences(user_id, feedback)
+            with gemini_usage("learning", [user_id]):
+                notes = await refresh_preferences(user_id, feedback)
         except Exception as exc:  # Gemini down: keep the old notes, retry next week (not every 30 minutes)
             logger.warning("Learned preferences for %s failed: %s: %s", user_id, type(exc).__name__, exc)
             counted = state["feedback_count"]

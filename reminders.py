@@ -114,6 +114,26 @@ async def send_deadline_alerts(bot, today: date, now: datetime | None = None) ->
     return sent
 
 
+CHANNEL_NUDGE = ("I'm not watching any channels for you yet, so I can't send you anything. Send me a channel's "
+                 "@username or t.me link, or forward me any post from a channel you follow.")
+
+
+async def send_channel_nudges(bot, today: date) -> int:
+    """ONE reminder for users who finished /start a day ago or more but never added a channel (they'd
+    otherwise never hear from the bot). Claimed before sending: never sent twice."""
+    sent = 0
+    for user_id in await db.users_without_channels(24):
+        if await db.is_paused(user_id, today):
+            continue
+        if not await db.claim_channel_nudge(user_id):
+            continue
+        status = await _deliver(bot, user_id, CHANNEL_NUDGE, None)
+        if status == "retry":
+            await db.release_channel_nudge(user_id)
+        sent += status == "sent"
+    return sent
+
+
 async def send_custom_reminders(bot, today: date) -> int:
     sent = 0
     for rem in await db.due_reminders(today):
@@ -134,7 +154,8 @@ async def check_once(bot, now: datetime | None = None) -> int:
     if now.hour < REMINDER_HOUR:
         return 0
     today = now.date()
-    sent = await send_custom_reminders(bot, today) + await send_deadline_alerts(bot, today)
+    sent = (await send_custom_reminders(bot, today) + await send_deadline_alerts(bot, today)
+            + await send_channel_nudges(bot, today))
     if sent:
         logger.info("Sent %d reminder(s)", sent)
     return sent

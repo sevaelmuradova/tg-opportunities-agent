@@ -18,7 +18,7 @@ from datetime import date
 from pydantic import BaseModel
 
 import db
-from gemini import post_with_retries
+from gemini import post_with_retries, usage as gemini_usage
 from tool_schemas import FUNCTION_DECLARATIONS
 from tools import TOOLS
 
@@ -389,6 +389,11 @@ MEMORY_NOTES = 30  # newest long-term notes sent with every message
 
 async def run_agent(user_id: str, message: str, replying_to: str | None = None) -> AgentTurn:
     """replying_to = the text of the message the user replied to in Telegram (None if not a reply)."""
+    with gemini_usage("chat", [user_id]):  # /stats: these calls are this user's chat
+        return await _run_agent(user_id, message, replying_to)
+
+
+async def _run_agent(user_id: str, message: str, replying_to: str | None) -> AgentTurn:
     profile = await db.get_user_profile(user_id)
     history = await db.get_recent_chat(user_id, HISTORY_TURNS, HISTORY_MINUTES)
     memories = await db.get_memories(user_id, MEMORY_NOTES)

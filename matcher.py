@@ -15,7 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, create_model
 
-from gemini import generate_structured
+from gemini import generate_structured, usage as gemini_usage
 import eligibility as official_rules
 from models import Eligibility, MatchAction, MatchResult, OpportunityData, UserProfile
 
@@ -520,7 +520,8 @@ async def _finish(opp: OpportunityData, profile: UserProfile, score: LLMScore, r
     # you" isn't verified (eval: CaCTuS said "open to international students"; the page required
     # enrolment). A page that says nothing never downgrades: eligible stays eligible.
     if web_check and score.fit_score >= FIT_MIN:
-        page = await official_rules.check(opp, profile, raw_text, opportunity_id)
+        with gemini_usage("eligibility"):
+            page = await official_rules.check(opp, profile, raw_text, opportunity_id)
         if page is not None and page.eligibility != "unclear":  # the official page settles it
             verdict, reason, source, quote = page.eligibility, page.reason, page.source_url, page.quote
         elif page is not None and verdict == "unclear":  # read, but the page doesn't say either

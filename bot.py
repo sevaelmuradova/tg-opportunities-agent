@@ -16,7 +16,8 @@ from datetime import date
 
 import httpx
 from telegram import (
-    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update,
+    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, MessageOriginChannel, ReplyKeyboardMarkup,
+    ReplyKeyboardRemove, Update,
 )
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError
@@ -34,7 +35,7 @@ from models import UserProfile
 
 logger = logging.getLogger(__name__)
 
-EDUCATION, INTERESTS, SKILLS, LANGUAGES, LOCATION, AGE, GOALS = range(7)
+EDUCATION, INTERESTS, SKILLS, LANGUAGES, LOCATION, AGE, GOALS, CHANNELS = range(8)
 SKIP_WORDS = {"skip", "-", "none", "no", "yo'q", "нет"}
 EDUCATION_CHOICES = {
     "high school": "high_school", "gap year": "gap_year", "undergraduate": "undergraduate",
@@ -50,6 +51,8 @@ MAX_MESSAGE = 4000  # Telegram's limit is 4096 characters
 # monitor account to join (Telegram caps an account at ~500 channels and rate-limits joining).
 MAX_CHANNELS_PER_USER = int(os.environ.get("MAX_CHANNELS_PER_USER", "15"))
 UPDATE_CONCURRENCY = 32  # updates handled at once (different users in parallel; see PerUserProcessor)
+# CHANNEL_SCAN=off: adding a channel doesn't scan its recent posts (saves Gemini calls on a local test bot).
+SCAN_NEW_CHANNELS = os.environ.get("CHANNEL_SCAN", "on").strip().lower() != "off"
 
 # ---------------------------------------------------------------- helpers
 
@@ -320,13 +323,41 @@ async def got_goals(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     kept = existing.model_dump(include={"max_application_fee", "no_fee_preferred"}) if existing else {}
     profile = UserProfile(**kept, **answers, goals=update.message.text.strip())
     await db.store_user_profile(user_id, profile)
-    await update.message.reply_text(
-        f"Saved ✓\n\nEducation: {profile.education_level}\nInterests: {', '.join(profile.fields_of_interest)}\n"
-        f"Skills: {', '.join(profile.skills) or '-'}\nLanguages: {', '.join(profile.languages) or '-'}\n"
-        f"Location: {profile.location}\nAge: {profile.age}\nGoals: {profile.goals}\n\n"
-        "Next: add channels to watch with /channels. You can also just talk to me, e.g. "
-        "\"add Python to my skills\", \"show me ML internships\", \"what deadlines do I have?\""
-    )
+    summary = (f"Saved ✓\n\nEducation: {profile.education_level}\nInterests: {', '.join(profile.fields_of_interest)}\n"
+               f"Skills: {', '.join(profile.skills) or '-'}\nLanguages: {', '.join(profile.languages) or '-'}\n"
+               f"Location: {profile.location}\nAge: {profile.age}\nGoals: {profile.goals}")
+    if await db.get_user_channels(user_id):  # redoing /start: channels are already set up
+        await update.message.reply_text(f"{summary}\n\n{ALL_SET}")
+        return ConversationHandler.END
+    await update.message.reply_text(f"{summary}\n\n{CHANNELS_QUESTION}")
+    return CHANNELS
+
+
+CHANNELS_QUESTION = ("Last step: which channels should I watch for you? Send their @usernames or t.me links "
+                     "(several at once is fine), or forward me any post from a channel.")
+ALL_SET = ("All set ✓ I'll send you the posts from your channels that fit you. Add more anytime by sending a "
+           "channel's @username or forwarding one of its posts; /channels lists them. You can also just talk to "
+           "me, e.g. \"show me ML internships\" or \"what deadlines do I have?\"")
+
+
+async def got_setup_channels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Last /start step: at least one channel before setup ends (without one the bot has nothing to do).
+    Accepts @usernames / t.me links (several per message) or a forwarded channel post."""
+    message, user_id = update.message, _uid(update)
+    is_forward, username = forwarded_from_channel(message)
+    if is_forward and not username:
+        await message.reply_text(f"{PRIVATE_CHANNEL} Send another one.")
+        return CHANNELS
+    usernames = [username] if is_forward else list(dict.fromkeys(CHANNEL_MENTION_RE.findall(message.text or "")))
+    if not usernames:
+        await message.reply_text("I need at least one channel to watch: send its @username or t.me link, or "
+                                 "forward me a post from it.")
+        return CHANNELS
+    lines = [(await _add_channel(context, user_id, u))[1] for u in usernames[:MAX_CHANNELS_PER_USER]]
+    if not await db.get_user_channels(user_id):
+        await message.reply_text("\n".join(lines) + "\n\nTry another channel.")
+        return CHANNELS
+    await message.reply_text("\n".join(lines) + f"\n\n{ALL_SET}")
     return ConversationHandler.END
 
 
@@ -375,7 +406,8 @@ async def _channels_view(user_id: str) -> tuple[str, InlineKeyboardMarkup | None
                                        for c in channels])
     else:
         text, markup = "You're not monitoring any channels yet.", None
-    return text + "\n\nTo add one, send its username, e.g. @EduGrandsUz", markup
+    return (text + "\n\nTo add one, send its username (e.g. @EduGrandsUz) or forward me any post from it.",
+            markup)
 
 
 async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -405,41 +437,74 @@ class _AddChannelFilter(filters.MessageFilter):
 ADD_CHANNEL = _AddChannelFilter()
 
 
-async def add_channel_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """User sent '@SomeChannel', a t.me link, or asked to add one: validate it's a public channel, then
-    monitor it."""
-    if not _allowed(update, context):
-        return
-    username = channel_to_add(update.message.text)
+PRIVATE_CHANNEL = ("That post is from a private channel. I can only watch public channels (ones with an "
+                   "@username).")
+
+
+def forwarded_from_channel(message) -> tuple[bool, str | None]:
+    """(is a post forwarded from a channel, that channel's username or None if it's private)."""
+    origin = getattr(message, "forward_origin", None)
+    if isinstance(origin, MessageOriginChannel):
+        return True, getattr(origin.chat, "username", None)
+    return False, None
+
+
+class _ForwardedFromChannelFilter(filters.MessageFilter):
+    def filter(self, message) -> bool:
+        return forwarded_from_channel(message)[0]
+
+
+FORWARDED_FROM_CHANNEL = _ForwardedFromChannelFilter()
+
+
+async def _add_channel(context: ContextTypes.DEFAULT_TYPE, user_id: str, username: str) -> tuple[str, str]:
+    """Validate one channel and start monitoring it for this user (join + background scan).
+    Returns (status, reply line); status is 'added', 'already' or 'refused'. Shared by '@X' messages,
+    forwarded posts and the last /start step."""
     try:
         chat = await context.bot.get_chat(f"@{username}")
     except TelegramError:
-        await update.message.reply_text(f"I couldn't find a public channel @{username}. Check the spelling.")
-        return
+        return "refused", f"I couldn't find a public channel @{username}. Check the spelling."
     if chat.type != "channel" or not chat.username:
-        await update.message.reply_text(f"@{username} isn't a public channel.")
-        return
+        return "refused", f"@{username} isn't a public channel."
 
     channel = f"@{chat.username}"  # Telegram's own capitalisation
-    current = await db.get_user_channels(_uid(update))
+    current = await db.get_user_channels(user_id)
     if (len(current) >= MAX_CHANNELS_PER_USER
             and channel.lower() not in {c.lower() for c in current}):
-        await update.message.reply_text(
-            f"You're monitoring {len(current)} channels, the limit for now. Remove one in /channels to add {channel}.")
-        return
-    added = await db.add_channel(_uid(update), channel)
+        return "refused", (f"You're monitoring {len(current)} channels, the limit for now. Remove one in "
+                           f"/channels to add {channel}.")
+    if not await db.add_channel(user_id, channel):
+        return "already", f"You're already monitoring {channel}."
     monitor = context.application.bot_data.get("monitor")
-    if added and monitor is not None:
+    if monitor is not None:
         await monitor.watch(channel)
-    await update.message.reply_text(
-        f"Now monitoring {channel} ✓ New posts will be checked against your profile."
-        if added else f"You're already monitoring {channel}."
-    )
-    if added and monitor is not None:
-        # Silent backfill: the user only sees notifications for matching posts. Background task: a scan
-        # takes minutes (and waits in monitor's scan queue); awaiting it here would block this user's
-        # next messages (PerUserProcessor keeps each user's updates in order).
-        context.application.create_task(_run_backfill(monitor, channel, _uid(update), context.bot))
+        if SCAN_NEW_CHANNELS:
+            # Silent backfill: the user only sees notifications for matching posts. Background task: a scan
+            # takes minutes (and waits in monitor's scan queue); awaiting it here would block this user's
+            # next messages (PerUserProcessor keeps each user's updates in order).
+            context.application.create_task(_run_backfill(monitor, channel, user_id, context.bot))
+    return "added", f"Now monitoring {channel} ✓ New posts will be checked against your profile."
+
+
+async def add_channel_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """User sent '@SomeChannel', a t.me link, or asked to add one."""
+    if not _allowed(update, context):
+        return
+    _, reply = await _add_channel(context, _uid(update), channel_to_add(update.message.text))
+    await update.message.reply_text(reply)
+
+
+async def forwarded_post_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """User forwarded a post from a channel: add that channel (easier than knowing its @username)."""
+    if not _allowed(update, context):
+        return
+    _, username = forwarded_from_channel(update.message)
+    if not username:
+        await update.message.reply_text(PRIVATE_CHANNEL)
+        return
+    _, reply = await _add_channel(context, _uid(update), username)
+    await update.message.reply_text(reply)
 
 
 async def _run_backfill(monitor, channel: str, user_id: str, bot) -> None:
@@ -665,11 +730,24 @@ def _env_allowed_ids() -> set[int]:
             if x.lstrip("-").isdigit()}
 
 
+def _paid_cost(g: dict) -> float | None:
+    """Dollars the counted tokens would cost on a paid key, if the owner set the current prices in .env
+    (GEMINI_PRICE_INPUT / GEMINI_PRICE_OUTPUT = $ per 1M tokens, from Google's pricing page). Prices change,
+    so none are built in."""
+    try:
+        price_in = float(os.environ["GEMINI_PRICE_INPUT"])
+        price_out = float(os.environ["GEMINI_PRICE_OUTPUT"])
+    except (KeyError, ValueError):
+        return None
+    return (g["input_tokens"] * price_in + g["output_tokens"] * price_out) / 1_000_000
+
+
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Owner only: is anyone actually using it? Totals for the last 7 days + one line per user (no names)."""
     if update.effective_user is None or update.effective_user.id != _owner_id():
         return
-    s = await db.usage_stats(7)
+    s, g = await db.usage_stats(7), await db.gemini_usage(7)
+    active_users = max(1, s["active"])
     lines = [
         f"📊 Last {s['days']} days",
         f"Users: {s['users']} total, {s['joined']} new, {s['active']} active",
@@ -677,18 +755,32 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Saved: {s['saved']} · Applied: {s['applied']} · Dismissed: {s['dismissed']}",
         f"Feedback: {s['feedback']} (see /feedbacks)",
         "",
-        "Per user (by join date; all time): joined · channels · notified · saved · applied · messages · last active",
+        f"🤖 Gemini, last {g['days']} days: {g['calls']} calls ({g['today']} today, busiest day {g['busiest_day']})",
+        "By purpose: " + (", ".join(f"{k} {v}" for k, v in g["by_purpose"].items()) or "-"),
+        f"Rate-limited (HTTP 429): {g['rate_limited']} ({g['rate_limited_today']} today) · other failures: {g['failed']}",
+        f"Tokens: {g['input_tokens']:,} in · {g['output_tokens']:,} out"
+        + (f" · ≈ ${cost:.2f} at paid prices" if (cost := _paid_cost(g)) is not None else ""),
+        f"Per active user: ≈ {g['calls'] / active_users:.0f} calls a week",
+        "",
+        "Per user (by join date): joined · channels · notified · taps/notif · saved · applied · msgs · "
+        "Gemini calls (7 days) · last active",
     ]
     for i, u in enumerate(s["per_user"], 1):
-        lines.append(f"{i}. {str(u['joined'])[:10]} · {u['channels']} ch · {u['notified']} notif · {u['saved']} saved · "
-                     f"{u['applied']} applied · {u['messages']} msgs · {str(u['last_active'] or '-')[:10]}")
+        taps = (u["taps"] + u["details"]) / u["notified"] if u["notified"] else 0
+        calls = g["per_user"].get(str(u["user_id"]), 0)
+        lines.append(f"{i}. {str(u['joined'])[:10]} · {u['channels']} ch · {u['notified']} notif · {taps:.0%} taps · "
+                     f"{u['saved']} saved · {u['applied']} applied · {u['messages']} msgs · {calls:.0f} calls · "
+                     f"{str(u['last_active'] or '-')[:10]}")
+    lines += ["", "taps/notif = Save, Dismiss, I applied or Details per notification: the share they actually react to. "
+              "Reading isn't visible to bots, so 0% can still mean they read and ignore."]
     for chunk in _chunks("\n".join(lines)):
         await update.message.reply_text(chunk)
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "/start - set up your profile\n/channels - channels I monitor for you\n/saved - your saved "
+        "/start - set up your profile\n/channels - channels I monitor for you (add one by sending its @username "
+        "or forwarding a post from it)\n/saved - your saved "
         "opportunities\n/deadlines [days] - upcoming deadlines (default 7)\n/reminders - scheduled reminders"
         "\n/digest - your weekly digest, now\n/pause, /resume - stop / restart my messages\n/memory - what I remember about you\n/feedback - tell the developer what you think (with your name or anonymously)\n/deletemydata - delete everything I store about you\n\nOr just write to me in Uzbek, Russian or English, e.g. "
         "\"remind me about #26 on Friday\"."
@@ -923,6 +1015,8 @@ def build_application(token: str, allowed_users: set[int] | None = None, invite_
             LOCATION: [MessageHandler(text_only, got_location)],
             AGE: [MessageHandler(text_only, got_age)],
             GOALS: [MessageHandler(text_only, got_goals)],
+            CHANNELS: [MessageHandler(text_only | (FORWARDED_FROM_CHANNEL & filters.UpdateType.MESSAGE),
+                                      got_setup_channels)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
     ))
@@ -941,6 +1035,8 @@ def build_application(token: str, allowed_users: set[int] | None = None, invite_
     app.add_handler(CommandHandler("deletemydata", deletemydata_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
+    # a post forwarded from a channel adds that channel (before the text handlers: it has text too)
+    app.add_handler(MessageHandler(FORWARDED_FROM_CHANNEL & filters.UpdateType.MESSAGE, forwarded_post_msg))
     app.add_handler(MessageHandler(ADD_CHANNEL & text_only, add_channel_msg))
     app.add_handler(MessageHandler(text_only, text_msg))
     app.add_handler(CallbackQueryHandler(button))

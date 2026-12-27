@@ -98,8 +98,24 @@ async def test_start_flow() -> None:
     bad_age = make_update("nineteen")
     check("invalid age is asked again", await bot.got_age(bad_age, ctx) == bot.AGE)
     await bot.got_age(make_update("19"), ctx)
-    state = await bot.got_goals(make_update("ML research and international programs"), ctx)
-    check("conversation ends", state == ConversationHandler.END)
+    goals = make_update("ML research and international programs")
+    state = await bot.got_goals(goals, ctx)
+    check("no channels yet -> setup asks for channels as the last step",
+          state == bot.CHANNELS and "Last step" in goals.message.last_reply())
+    nothing = make_update("I don't know")
+    check("...an answer without a channel -> asked again", await bot.got_setup_channels(nothing, ctx) == bot.CHANNELS
+          and "at least one channel" in nothing.message.last_reply())
+    ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="SetupChan")
+    channel_answer = make_update("@SetupChan")
+    state = await bot.got_setup_channels(channel_answer, ctx)
+    check("a channel -> added, 'All set', conversation ends", state == ConversationHandler.END
+          and "All set" in channel_answer.message.last_reply() and await db.get_user_channels(USER) == ["@SetupChan"])
+    redo = make_update("ML research and international programs")
+    ctx.user_data["profile"] = (await db.get_user_profile(USER)).model_dump(
+        exclude={"goals", "max_application_fee", "no_fee_preferred"})  # the answers of a second /start run
+    check("redoing /start with channels already set -> no channel question",
+          await bot.got_goals(redo, ctx) == ConversationHandler.END and "All set" in redo.message.last_reply())
+    await db.remove_channel(USER, "@SetupChan")  # (later tests start without channels)
 
     profile = await db.get_user_profile(USER)
     check("profile stored", profile is not None)
@@ -1955,11 +1971,113 @@ async def test_invite_delete_stats() -> None:
         update = make_update("/stats")
         update.effective_user.id = owner
         await bot.stats_cmd(update, make_context())
-        text = update.message.last_reply()
+        text = "\n".join(c.args[0] for c in update.message.reply_text.await_args_list)
         check("/stats for the owner: totals + per-user lines, no names or ids",
               "Users:" in text and "Saved:" in text and "Per user" in text and "New Person" not in text
               and str(newcomer) not in text)
     check("usage_stats counted the newcomer while they existed", stats_before["users"] >= 1 and stats_before["active"] >= 1)
+
+
+async def test_channel_onboarding() -> None:
+    import reminders
+    from telegram import Chat, MessageOriginChannel
+    print("\n===== 25. Adding channels: forwarded posts, setup step, one reminder =====")
+
+    def forwarded(username, text="Some post text"):
+        update = make_update(text)
+        update.message.forward_origin = MessageOriginChannel(
+            date=datetime.now(timezone.utc), chat=Chat(id=-1001, type="channel", username=username), message_id=7)
+        return update
+
+    check("filter: a post forwarded from a channel is recognised, a normal message isn't",
+          bot.FORWARDED_FROM_CHANNEL.filter(forwarded("FwdChan").message)
+          and not bot.FORWARDED_FROM_CHANNEL.filter(make_update("hello").message))
+
+    uid = str(USER_ID)
+    ctx = make_context()
+    ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="FwdChan")
+    update = forwarded("FwdChan")
+    await bot.forwarded_post_msg(update, ctx)
+    check("forwarding a public channel's post adds that channel", "@FwdChan" in await db.get_user_channels(uid)
+          and "Now monitoring @FwdChan" in update.message.last_reply())
+    update = forwarded(None)
+    await bot.forwarded_post_msg(update, ctx)
+    check("a post from a private channel -> explained, nothing added", "private channel" in update.message.last_reply())
+    await db.remove_channel(uid, "@FwdChan")
+
+    ctx = make_context()
+    ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="FwdChan")
+    check("the last setup step accepts a forwarded post", await bot.got_setup_channels(forwarded("FwdChan"), ctx)
+          == ConversationHandler.END)
+    await db.remove_channel(uid, "@FwdChan")
+    ctx.bot.get_chat.side_effect = lambda name: SimpleNamespace(type="channel", username=name.lstrip("@"))
+    several = make_update("@ChanOne @ChanTwo t.me/ChanThree")
+    await bot.got_setup_channels(several, ctx)
+    check("several channels in one message -> all added",
+          {"@ChanOne", "@ChanTwo", "@ChanThree"} <= set(await db.get_user_channels(uid)))
+    for c in ("@ChanOne", "@ChanTwo", "@ChanThree"):
+        await db.remove_channel(uid, c)
+
+    # one reminder for people who set up a day ago and still have no channels
+    lonely, fresh, busy = "808080", "818182", "828283"
+    for u in (lonely, fresh, busy):
+        await db.store_user_profile(u, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                    fields_of_interest=["ml"], skills=[], languages=[], goals="x"))
+    await sql("UPDATE user_profiles SET created_at = datetime('now', '-2 days') WHERE user_id IN (?, ?)", (lonely, busy))
+    await db.add_channel(busy, "@BusyChan")
+    fake = AsyncMock()
+    await reminders.send_channel_nudges(fake, date.today())
+    await reminders.send_channel_nudges(fake, date.today())
+    check("no channels a day after setup -> ONE reminder (not repeated)",
+          len(sent_to(fake, int(lonely))) == 1 and "forward" in sent_to(fake, int(lonely))[0])
+    check("...not for someone who just set up, or who has channels",
+          not sent_to(fake, int(fresh)) and not sent_to(fake, int(busy)))
+
+
+async def test_gemini_usage() -> None:
+    import gemini
+    import httpx
+    print("\n===== 26. Gemini usage in /stats (fake Google server, no quota used) =====")
+    answers = iter([429, 200, 200, 200])  # first attempt rate-limited, then fine
+
+    def fake_google(request):
+        status = next(answers)
+        body = {"candidates": [{"content": {"parts": [{"text": "{}"}]}}],
+                "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 50, "thoughtsTokenCount": 10}}
+        return httpx.Response(status, json=body if status == 200 else {"error": "quota"})
+
+    real_client = httpx.AsyncClient
+    with patch("gemini.httpx.AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(fake_google))), \
+            patch("gemini.record_usage", True), patch("gemini.BASE_DELAY", 0):
+        with gemini.usage("chat", ["900001"]):
+            await gemini.post_with_retries({"contents": []})   # 429 on the first model, then 200
+        with gemini.usage("score", ["900001", "900002"]):     # one batch call for two users
+            await gemini.post_with_retries({"contents": []})
+        with gemini.usage("extract", []):                      # a shared post extraction
+            await gemini.post_with_retries({"contents": []})
+    g = await db.gemini_usage(7)
+    check("calls counted by purpose (chat 1, score 1, extract 1)",
+          g["by_purpose"].get("chat") == 1 and g["by_purpose"].get("score") == 1 and g["by_purpose"].get("extract") == 1)
+    check("a rate-limited attempt is counted separately (429: 1)", g["rate_limited"] == 1)
+    check("tokens recorded, thinking counted as output (3 x 1000 in, 3 x 60 out)",
+          g["input_tokens"] == 3000 and g["output_tokens"] == 180)
+    check("per-user share: a batch call for 2 users counts half each", g["per_user"].get("900001") == 1.5
+          and g["per_user"].get("900002") == 0.5 and g["shared"] == 1)
+
+    with patch.dict(os.environ, {"TELEGRAM_OWNER_ID": "424242", "GEMINI_PRICE_INPUT": "0.10",
+                                 "GEMINI_PRICE_OUTPUT": "0.40"}):
+        update = make_update("/stats")
+        update.effective_user.id = 424242
+        await bot.stats_cmd(update, make_context())
+        text = "\n".join(c.args[0] for c in update.message.reply_text.await_args_list)
+    check("/stats shows Gemini calls, 429s, tokens and an estimate when prices are set",
+          "Gemini, last 7 days: 3 calls" in text and "HTTP 429): 1" in text and "≈ $0.00" in text and "taps/notif" in text)
+
+    await db.delete_user_data("900001")
+    g = await db.gemini_usage(7)
+    check("/deletemydata removes the user's id from usage rows (the counts stay)",
+          "900001" not in g["per_user"] and g["calls"] == 3)
+    check("usage isn't recorded unless the running bot turns it on", gemini.record_usage is False)
 
 
 async def count_rows(table: str, user_id: str) -> int:
@@ -1999,6 +2117,8 @@ async def main() -> None:
     await test_load()
     await test_feedback()
     await test_invite_delete_stats()
+    await test_channel_onboarding()
+    await test_gemini_usage()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

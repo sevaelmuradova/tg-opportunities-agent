@@ -154,7 +154,8 @@ async def is_repost(result: dict, user_id: str) -> bool:
     (duplicates.py). A post that moved a save (extends_saved) is always sent."""
     if result.get("extends_saved"):
         return False
-    twin = await notified_twin(result["opportunity_id"], result.get("opportunity") or {}, user_id)
+    with gemini.usage("duplicates", [user_id]):
+        twin = await notified_twin(result["opportunity_id"], result.get("opportunity") or {}, user_id)
     if twin is not None:
         logger.info("#%s not notified to %s: same opportunity as #%s", result["opportunity_id"], user_id, twin)
     return twin is not None

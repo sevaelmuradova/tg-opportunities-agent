@@ -5,7 +5,7 @@ import logging
 import os
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import TypeVar
 
 import httpx
@@ -33,6 +33,40 @@ GEMINI_CONCURRENCY = max(1, int(os.environ.get("GEMINI_CONCURRENCY", "4")))
 GEMINI_BACKGROUND_CONCURRENCY = max(1, min(GEMINI_CONCURRENCY, int(os.environ.get("GEMINI_BACKGROUND_CONCURRENCY", "2"))))
 GEMINI_RPM = max(0, int(os.environ.get("GEMINI_RPM", "0")))
 _background = contextvars.ContextVar("gemini_background", default=False)
+
+
+# ---------------------------------------------------------------- usage recording (/stats)
+# Every request attempt is stored (db.gemini_calls) with what it was for and which users it served, so the
+# owner can see real calls per day / per user, rate limits and tokens before choosing a price. The scope is
+# set with `with gemini.usage(purpose, users):` around the code that makes the calls (agent, pipeline,
+# matcher...); nested scopes override only what they name. Off unless main.py turns it on (tests and
+# scripts never write usage rows into a database).
+record_usage = False
+_usage = contextvars.ContextVar("gemini_usage", default=("other", ()))
+
+
+@contextmanager
+def usage(purpose: str | None = None, users=None):
+    current_purpose, current_users = _usage.get()
+    token = _usage.set((purpose or current_purpose, tuple(users) if users is not None else current_users))
+    try:
+        yield
+    finally:
+        _usage.reset(token)
+
+
+async def _record(model: str, status: int, response: httpx.Response | None) -> None:
+    if not record_usage:
+        return
+    try:
+        import db  # (lazy: db isn't needed by scripts that only call Gemini)
+        meta = response.json().get("usageMetadata", {}) if response is not None and status == 200 else {}
+        output = (meta.get("candidatesTokenCount") or 0) + (meta.get("thoughtsTokenCount") or 0)  # thinking is billed as output
+        purpose, users = _usage.get()
+        await db.record_gemini_call(purpose, model, status, list(users), meta.get("promptTokenCount"),
+                                    output if meta else None)
+    except Exception as exc:  # usage stats must never break a request
+        logger.debug("Couldn't record Gemini usage: %s", exc)
 
 
 class _Limits:
@@ -137,7 +171,9 @@ async def post_with_retries(payload: dict | None = None, models: list[str] | Non
                         )
                 except httpx.TransportError as exc:  # includes timeouts and connection errors
                     last_error, reason = exc, type(exc).__name__
+                    await _record(model, 0, None)
                 else:
+                    await _record(model, response.status_code, response)
                     if response.status_code not in FALLBACK_STATUSES:
                         response.raise_for_status()  # e.g. 400 bad request, 403 bad key: fail immediately
                         if round_no > 1 or model != models[0]:

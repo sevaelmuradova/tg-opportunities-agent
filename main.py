@@ -8,6 +8,7 @@ from functools import partial
 
 import config  # noqa: F401  -- loads .env into os.environ
 import db
+import gemini
 from bot import build_application, send_notification, set_commands
 from monitor import ChannelMonitor
 from reminders import run_forever as run_reminders
@@ -39,12 +40,16 @@ async def main() -> None:
         logging.warning("TELEGRAM_ALLOWED_USERS and INVITE_CODE are empty: anyone who finds the bot can use it")
 
     await db.init_db()
+    gemini.record_usage = True  # /stats: count every Gemini request (purpose, users, tokens)
     # people who joined with the invite link earlier keep access (even if INVITE_CODE changed since)
     allowed = settings["allowed"] | await db.invited_user_ids()
     app = build_application(settings["token"], allowed, settings["invite_code"])
     monitor = ChannelMonitor(
         settings["api_id"], settings["api_hash"], settings["phone"],
         notify=partial(send_notification, app.bot), threshold=settings["threshold"],
+        # MONITOR_SESSION: the Telethon login file name (default monitor.session). A local test run uses its
+        # own (e.g. MONITOR_SESSION=dev -> dev.session), so it never touches the real one.
+        session=os.environ.get("MONITOR_SESSION", "monitor").strip() or "monitor",
     )
     app.bot_data["monitor"] = monitor  # so /channels can join newly added channels
 

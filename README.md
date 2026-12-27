@@ -58,6 +58,8 @@ INVITE_CODE=pick-a-secret-word
 # GEMINI_CONCURRENCY=4              Gemini calls in flight at once (more wait their turn)
 # GEMINI_BACKGROUND_CONCURRENCY=2   of those, how many post scoring / channel scans may use
 # GEMINI_RPM=0                      >0 spaces calls to this many per minute (your key's limit), 0 = off
+# GEMINI_PRICE_INPUT=  GEMINI_PRICE_OUTPUT=   $ per 1M tokens from Google's pricing page: /stats then
+#                                   estimates what the counted usage would cost on a paid key
 ```
 
 Then install the dependencies:
@@ -80,10 +82,12 @@ private and never share it.
 
 ### 5. Add channels
 Open your bot in Telegram:
-1. Send `/start` and answer the 7 profile questions.
-2. Send `/channels`, then send a channel username such as `@EduGrandsUz` (or a `t.me/...` link).
-   Your account joins the channel so it receives new posts. Remove a channel with the button
-   under `/channels`.
+1. Send `/start` and answer the 7 profile questions. The last step asks for the channels to watch:
+   send their usernames such as `@EduGrandsUz` (or `t.me/...` links, several at once), or forward any
+   post from a channel. Setup finishes once at least one channel is added.
+2. Add more later the same way: send a channel's username or forward one of its posts. The monitor
+   account joins the channel so it receives new posts. `/channels` lists them, with Remove buttons.
+   Someone who set up without a channel (e.g. pressed /cancel) gets one reminder a day later.
 3. Adding a channel also scans its posts from the last 14 days (up to 100) automatically, in the
    background: you get a notification for each one that matches your profile (nothing if none match).
    Scans run one at a time, so with several people adding channels it can take a while. Each person
@@ -95,6 +99,16 @@ published while it was off (per channel, up to 200 posts / 30 days). Every new t
 When a post scores at least `NOTIFICATION_THRESHOLD` (default 60), you get the original post
 (with a **View in channel** button), then a short line with its number, title and deadline, and **Save / Dismiss / Details**
 buttons. Only when your eligibility is unclear does it add why, with a link to check the rules.
+
+## Testing changes on a second bot (locally)
+Try new features on a separate test bot before the live one gets them (the server only changes when you
+`git pull` there). Create a test bot with BotFather, then on your computer:
+```bash
+TELEGRAM_BOT_TOKEN=<test bot token> TELEGRAM_PHONE=<monitor account number> MONITOR_SESSION=dev \
+  DB_PATH=dev.db CHANNEL_SCAN=off .venv/bin/python main.py
+```
+These override `.env` for that run only: its own Telegram login file (`dev.session`; the first run asks for
+a login code), its own empty database, and no channel scans (fewer Gemini calls). Ctrl+C to stop.
 
 ## Commands
 Type `/` in the chat to see this list with descriptions (in English, Uzbek or Russian, following your
