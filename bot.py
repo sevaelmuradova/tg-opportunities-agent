@@ -48,7 +48,7 @@ ADD_WORDS = re.compile(r"\b(add|follow|monitor|track|watch|subscribe)|qo['â€˜`â€
 MAX_MESSAGE = 4000  # Telegram's limit is 4096 characters
 # Per-user channel limit: each new channel costs a scan (Gemini calls) and one more channel for the
 # monitor account to join (Telegram caps an account at ~500 channels and rate-limits joining).
-MAX_CHANNELS_PER_USER = int(os.environ.get("MAX_CHANNELS_PER_USER", "8"))
+MAX_CHANNELS_PER_USER = int(os.environ.get("MAX_CHANNELS_PER_USER", "15"))
 UPDATE_CONCURRENCY = 32  # updates handled at once (different users in parallel; see PerUserProcessor)
 
 # ---------------------------------------------------------------- helpers

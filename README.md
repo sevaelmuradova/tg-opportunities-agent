@@ -54,7 +54,7 @@ TELEGRAM_OWNER_ID=123456789
 INVITE_CODE=pick-a-secret-word
 
 # Optional, for many users (defaults shown):
-# MAX_CHANNELS_PER_USER=8           channels one person can monitor
+# MAX_CHANNELS_PER_USER=15          channels one person can monitor
 # GEMINI_CONCURRENCY=4              Gemini calls in flight at once (more wait their turn)
 # GEMINI_BACKGROUND_CONCURRENCY=2   of those, how many post scoring / channel scans may use
 # GEMINI_RPM=0                      >0 spaces calls to this many per minute (your key's limit), 0 = off
@@ -87,7 +87,7 @@ Open your bot in Telegram:
 3. Adding a channel also scans its posts from the last 14 days (up to 100) automatically, in the
    background: you get a notification for each one that matches your profile (nothing if none match).
    Scans run one at a time, so with several people adding channels it can take a while. Each person
-   can monitor up to `MAX_CHANNELS_PER_USER` channels (default 8).
+   can monitor up to `MAX_CHANNELS_PER_USER` channels (default 15).
 
 ### 6. It's monitoring
 Keep `main.py` running. If you stop it, nothing is lost: on the next start it first processes the posts
