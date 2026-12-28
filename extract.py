@@ -1,4 +1,5 @@
-from datetime import date
+import re
+from datetime import date, timedelta
 
 from gemini import generate_structured
 from models import OpportunityData
@@ -16,9 +17,9 @@ Rules:
 (yanvar, fevral, mart, aprel, may, iyun, iyul, avgust, sentabr, oktabr, noyabr, dekabr; \
 or Cyrillic) or Russian (января, февраля, марта, ...).
   - Full date: parse it ("January 15, 2027" -> 2027-01-15; "2027-yil 28-fevral" -> 2027-02-28).
-  - Day + month without a year ("5-dekabr"): the first occurrence on or after the date the post was \
-PUBLISHED (given above), not after today. E.g. published 2026-11-18, "24 ноября" -> 2026-11-24 (even \
-if today is later); published 2026-12-08, "5-dekabr" -> 2027-12-05.
+  - Day + month without a year ("5-dekabr"): the year of the date the post was PUBLISHED (given \
+above), not of today. E.g. published 2026-11-18, "24 ноября" -> 2026-11-24 (even if today is later); \
+published 2026-12-03, "15-dekabr" -> 2026-12-15. (The year is re-checked in code.)
   - Month only ("dekabr", "until March"): the last day of the next occurrence of that month.
   - Rolling, open, no deadline, or not a date: null.
   - Events (conferences, meetups, talks, webinars, hackathons) with no separate registration/application \
@@ -56,4 +57,27 @@ async def extract_opportunity(text: str, post_date: date | None = None) -> Oppor
     published = post_date or date.today()
     prompt = (f"Today's date: {date.today().isoformat()}\nThe post was published on: {published.isoformat()}\n\n"
               f"{SYSTEM_PROMPT}")
-    return await generate_structured(prompt, text, OpportunityData)
+    opportunity = await generate_structured(prompt, text, OpportunityData)
+    opportunity.deadline_parsed = fix_year(opportunity.deadline_raw, opportunity.deadline_parsed, published)
+    return opportunity
+
+
+YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+PAST_GRACE = timedelta(days=60)  # a year-less date this far before publishing = just passed (same year)
+
+
+def fix_year(deadline_raw: str | None, parsed: date | None, published: date) -> date | None:
+    """The model sometimes puts a year-less deadline ("15-dekabr") in the wrong year (seen: 2027 for a
+    post published 2026-12). If the raw text names no year, pick the year in code: the same day/month
+    in the window [published - 60 days, published + ~10 months). A date shortly before publishing is
+    one that just passed (stale repost -> filtered as closed), not one a year away."""
+    if parsed is None or not deadline_raw or YEAR.search(deadline_raw):
+        return parsed
+    for year in (published.year - 1, published.year, published.year + 1):
+        try:
+            candidate = parsed.replace(year=year)
+        except ValueError:  # 29 Feb in a non-leap year
+            candidate = parsed.replace(year=year, day=28)
+        if published - PAST_GRACE <= candidate < published - PAST_GRACE + timedelta(days=365):
+            return candidate
+    return parsed

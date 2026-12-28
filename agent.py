@@ -62,6 +62,8 @@ first tool AND `then` in the same response; you'll see the results and do the st
 "internship") + then("save the best result"); "show my saved ones and remind me about the closest \
 deadline 2 days before" -> get_saved + then("set a reminder 2 days before the closest deadline"). \
 Never answer such a message with the first tool alone, and never guess IDs you haven't seen.
+- "All", "every", "the ones that/whose ...", "which ones": the user wants the complete list, not a few \
+suggestions: search_opportunities with limit 15.
 - "Still open", "can still apply/register", "not expired": search_opportunities already returns only \
 open opportunities (include_closed false). Kinds like "summer programs", "hackathons": put the topic \
 in query and the kind in type when one fits.
@@ -111,6 +113,9 @@ the CURRENT message does (the user can switch language at any time).
 - Use only facts from the tool result; never invent opportunities, dates, links or scores. For \
 general_question, answer from general knowledge, tailored to the profile in the result.
 - If the result is empty, say so plainly and suggest a next step (e.g. a broader search).
+- For a list of opportunities: include EVERY one in the result (it's already filtered: open ones only \
+unless it says otherwise). Never leave one out because its eligibility is unclear (say it's unclear) or it \
+has no deadline (say "no deadline stated").
 - If the result has an "error", explain it simply and say how to fix it.
 - For set_reminder: confirm the day as weekday + date (e.g. "Friday, 11 December"); mention a \
 "warning" if present. Saved opportunities already get automatic deadline alerts (7, 3, 1 days before \
@@ -250,6 +255,7 @@ def format_memories(memories: list[dict]) -> str:
     return "\n".join(f"- [{m['id']}] {m['text']}" for m in memories) or "(none)"
 
 
+PRIVATE_ARG_TOOLS = {"update_profile", "remember", "general_question", "set_reminder"}  # args = personal text
 MAX_TOOLS = 3  # independent actions per message ("add X to my goals and remember Y")
 
 
@@ -409,7 +415,12 @@ async def _run_agent(user_id: str, message: str, replying_to: str | None) -> Age
             if key in ran:
                 continue
             ran.add(key)
-            calls.append({"tool": tool, "args": args, "result": await _execute_tool(user_id, tool, args)})
+            result = await _execute_tool(user_id, tool, args)
+            # (tool + its arguments, for debugging "why did it miss X?"; personal-note tools log no content)
+            logger.info("Tool %s %s -> %s", tool, "(args hidden)" if tool in PRIVATE_ARG_TOOLS else args,
+                        f"{result.get('count')} results" if isinstance(result, dict) and "count" in result
+                        else "error" if isinstance(result, dict) and "error" in result else "ok")
+            calls.append({"tool": tool, "args": args, "result": result})
         if not step:
             break
     if any(c["tool"] in ("remember", "forget", "update_profile") for c in calls):  # reply sees notes as they are now

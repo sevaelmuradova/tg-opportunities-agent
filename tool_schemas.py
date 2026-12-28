@@ -19,7 +19,9 @@ FUNCTION_DECLARATIONS = [
     {
         "name": "search_opportunities",
         "description": "Search stored opportunities by keyword, optionally filtered by type, source channel "
-        "and minimum relevance score. Returns the top 5 matches, best first, still open by default. Use for "
+        "and minimum relevance score. Returns the top matches (5 with a topic, 10 without, unless `limit` says), best first, still "
+        "open by default. 'Still open' / 'deadline not passed' is NOT a topic: it's the default, leave query "
+        "empty for it. Use for "
         "'show me / find / any ... ?', 'summer programs I can still apply to', 'hackathons open now' and for "
         "'what's relevant from @SomeChannel?'.",
         "parameters": {
@@ -44,6 +46,12 @@ FUNCTION_DECLARATIONS = [
                     "description": "Only posts from this Telegram channel, as its username, e.g. '@EduGrandsUz', "
                     "when the user names a channel ('@X', 't.me/X', 'X kanalidan'). Null for all channels. "
                     "With a channel and no topic, use an empty query.",
+                },
+                "limit": {
+                    "type": "INTEGER",
+                    "nullable": True,
+                    "description": "How many to return, 1-15 (default: 5 with a topic, 10 without). Use 15 when the user wants all / "
+                    "every / 'the ones that ...' rather than a few suggestions.",
                 },
                 "min_score": {
                     "type": "INTEGER",

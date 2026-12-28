@@ -358,7 +358,15 @@ async def test_search_by_channel(opp_id: int) -> None:
     check("results say which channel they came from", result["opportunities"][0]["source_channel"] == "@EduGrandsUz")
     other = await bot.tools.search_opportunities(USER, "", channel="@Abror1600")
     check("other channel -> no results, and says nothing is stored from it",
-          other["count"] == 0 and other["channel_posts_stored"] == 0 and "30 days" in other["note"])
+          other["count"] == 0 and other["channel_posts_stored"] == 0 and "recent posts" in other["note"])
+    check("list words aren't a topic ('the ones whose deadline has not passed yet' -> no topic)",
+          bot.tools.topic_of("the ones that the deadlines have not passed yet") == ""
+          and bot.tools.topic_of("open opportunities") == ""
+          and bot.tools.topic_of("open machine learning internships") == "open machine learning internships")
+    generic = await bot.tools.search_opportunities(USER, "deadlines not passed yet", channel="@EduGrandsUz")
+    check("...so such a query lists the channel's posts instead of filtering by meaning",
+          [o["id"] for o in generic["opportunities"]] == [opp_id] and generic["query"] == "")
+    check("limit is capped at 15", (await bot.tools.search_opportunities(USER, "", limit=500))["count"] <= 15)
     everything = await bot.tools.search_opportunities(USER, "")
     check("no channel -> all channels, no channel fields", opp_id in [o["id"] for o in everything["opportunities"]]
           and "channel" not in everything)
@@ -2080,6 +2088,39 @@ async def test_gemini_usage() -> None:
     check("usage isn't recorded unless the running bot turns it on", gemini.record_usage is False)
 
 
+async def test_deadline_year() -> None:
+    print("\n27. Year-less deadlines get the right year")
+    from extract import fix_year
+    from fix_deadline_years import repair
+    d = date.fromisoformat
+    check("#110 case: published 13 Dec, '15-dekabr' read as 2027 -> 2026-12-15",
+          fix_year("15-dekabr", d("2027-12-15"), d("2026-12-13")) == d("2026-12-15"))
+    check("a date just before publishing stays in the past (stale repost -> closed)",
+          fix_year("5-dekabr", d("2027-12-05"), d("2026-12-08")) == d("2026-12-05"))
+    check("published in December, '10-yanvar' -> next January",
+          fix_year("10-yanvar", d("2026-01-10"), d("2026-12-20")) == d("2027-01-10"))
+    check("published in January, '28-dekabr' -> the December that just passed",
+          fix_year("28-dekabr", d("2026-12-28"), d("2026-01-05")) == d("2025-12-28"))
+    check("an explicit year in the text is never changed",
+          fix_year("15-dekabr 2027", d("2027-12-15"), d("2026-12-13")) == d("2027-12-15"))
+    check("no deadline stays None", fix_year(None, None, d("2026-12-13")) is None)
+    check("29 Feb in a non-leap year doesn't crash",
+          fix_year("29-fevral", d("2028-02-29"), d("2026-12-01")) == d("2027-02-28"))
+    import sqlite3
+    conn = sqlite3.connect(os.environ["DB_PATH"])
+    conn.execute("INSERT INTO opportunities (title, deadline_raw, deadline_parsed, created_at) "
+                 "VALUES ('Year test', '15-dekabr', '2027-12-15', '2026-12-13 18:04:03')")
+    conn.commit()
+    check("repair dry run finds the wrong year without writing",
+          any(c[1] == "Year test" for c in repair(conn, apply=False))
+          and conn.execute("SELECT deadline_parsed FROM opportunities WHERE title='Year test'").fetchone()[0] == "2027-12-15")
+    repair(conn, apply=True)
+    check("repair --apply fixes it, and a second run changes nothing",
+          conn.execute("SELECT deadline_parsed FROM opportunities WHERE title='Year test'").fetchone()[0] == "2026-12-15"
+          and not any(c[1] == "Year test" for c in repair(conn, apply=False)))
+    conn.close()
+
+
 async def count_rows(table: str, user_id: str) -> int:
     import aiosqlite
     async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
@@ -2119,6 +2160,7 @@ async def main() -> None:
     await test_invite_delete_stats()
     await test_channel_onboarding()
     await test_gemini_usage()
+    await test_deadline_year()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

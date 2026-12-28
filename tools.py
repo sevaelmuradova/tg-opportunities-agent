@@ -43,20 +43,43 @@ async def _require_opportunity(opportunity_id: int) -> dict:
     return opp
 
 
+# Words that describe the LIST, not a topic ("open ones", "deadlines not passed yet", "all opportunities").
+# A query made only of these is no topic at all: searched "by meaning", such words kept an arbitrary few
+# posts and dropped the rest (a still-open fair went missing from "the ones whose deadline hasn't passed").
+GENERIC_QUERY_WORDS = {
+    "open", "opened", "still", "available", "upcoming", "current", "currently", "active", "valid", "now", "yet",
+    "opportunity", "opportunities", "deadline", "deadlines", "passed", "expired", "closed", "not", "no", "haven",
+    "hasn", "have", "has", "ones", "one", "all", "any", "every", "everything", "show", "list", "give", "find",
+    "can", "could", "apply", "applying", "register", "which", "that", "the", "a", "an", "for", "me", "my", "i",
+    "to", "of", "in", "with", "new", "latest", "recent", "best", "relevant", "good", "posts", "post", "items",
+}
+MAX_RESULTS = 15
+
+
+def topic_of(query: str | None) -> str:
+    """The query, or "" if it has no topic words (only list words like 'open', 'deadline', 'all')."""
+    words = re.findall(r"[^\W\d_]+", (query or "").lower())
+    return (query or "").strip() if any(w not in GENERIC_QUERY_WORDS for w in words) else ""
+
+
 async def search_opportunities(user_id: str, query: str = "", type: str | None = None, min_score: int = 50,
-                               channel: str | None = None, include_closed: bool = False) -> dict:
+                               channel: str | None = None, include_closed: bool = False, limit: int | None = None) -> dict:
     channel = db.normalize_channel(channel)
+    query = topic_of(query)
+    # default: 5 suggestions for a topic; 10 for a plain list ("the open ones from @X"), where 5 silently cut
+    # real matches (a fair in 6th place went missing)
+    limit = max(1, min(MAX_RESULTS, int(limit or (5 if query else 10))))
     results = None
-    if (query or "").strip():
+    if query:
         try:  # semantic: rank everything that passes the filters by meaning
             candidates = await db.search_opportunities(user_id, "", type, int(min_score), limit=200, channel=channel,
                                                        include_closed=bool(include_closed))
-            results = await semantic.rank(query, candidates)
+            results = await semantic.rank(query, candidates, limit=limit)
         except Exception as exc:  # embedding API down/unavailable -> plain keyword search
             # (exc.__class__, not type(exc): the `type` parameter shadows the builtin here)
             logger.warning("Semantic search failed (%s: %s); using keyword search", exc.__class__.__name__, exc)
     if results is None:
-        results = await db.search_opportunities(user_id, query or "", type, int(min_score), channel=channel,
+        results = await db.search_opportunities(user_id, query, type, int(min_score), limit=limit, channel=channel,
                                                 include_closed=bool(include_closed))
     out = {"query": query, "type": type, "min_score": min_score,
            "deadlines": "including closed ones" if include_closed else "only still open (deadline not passed)",
@@ -66,12 +89,12 @@ async def search_opportunities(user_id: str, query: str = "", type: str | None =
         # can't confuse "nothing relevant" with "nothing from this channel has been scanned yet".
         stored = await db.count_channel_opportunities(channel)
         if (user_id, channel.lower()) in ACTIVE_SCANS:
-            note = (f"A scan of the last 30 days of {channel} is still running ({stored} posts processed so "
+            note = (f"A scan of the recent posts of {channel} is still running ({stored} posts processed so "
                     "far), so results are incomplete. Tell the user to ask again in a few minutes.")
             out["scan_in_progress"] = True
         elif not stored:
             note = (f"No posts from {channel} have been processed yet. Chat can't fetch channel history; "
-                    "re-adding the channel in /channels scans its last 30 days (takes a few minutes).")
+                    "re-adding the channel in /channels scans its recent posts (takes a few minutes).")
         elif not results:
             note = (f"{stored} posts from {channel} have been processed, but none scored {min_score} or "
                     "more for this user's profile (or they were dismissed).")
