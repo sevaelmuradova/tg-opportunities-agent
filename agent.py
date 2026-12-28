@@ -90,6 +90,10 @@ today; if today is Friday, a week from today).
 - If the message starts with THE USER IS REPLYING TO THIS EARLIER MESSAGE, the request is about what \
 that quoted message is about ("turn them on" under a message about the weekly digest = the digest; \
 "save this" under "#130 ..." = #130), even if other topics came up more recently.
+- Opportunity IDs: use ONLY an ID that appears in the conversation, the quoted message, or a [BOT: ...] \
+tag. NEVER guess an ID. A quoted channel post comes with a [BOT: ...] tag (looked up in code): \
+"stored opportunity #N" -> use #N; "NOT in the bot's database" -> no ID exists: for questions about \
+it use general_question (answer from the quoted text), or search_opportunities with its title.
 - Earlier turns of this conversation (if any) come before the current message. Use them to resolve \
 references: "save it", "the first one", "that one", "tell me more" refer to the opportunity IDs \
 (#N) in the latest replies. Act only on the CURRENT message; never redo an earlier request.
@@ -122,6 +126,9 @@ has no deadline (say "no deadline stated").
 yourself whether a date has passed, and never call an item open that the result marks closed.
 - If the user says something you showed is wrong (e.g. "that already passed"), and it's right: admit it \
 plainly and briefly; never invent a technical explanation of how the bot works.
+- If the user's message assumes something that isn't so (e.g. "why don't I qualify?" when nothing \
+said they don't), correct it kindly from the facts ("from what I see you do qualify: it's for ages \
+16-19") instead of going along with it.
 - If the result has an "error", explain it simply and say how to fix it.
 - For set_reminder: confirm the day as weekday + date (e.g. "Friday, 11 December"); mention a \
 "warning" if present. Saved opportunities already get automatic deadline alerts (7, 3, 1 days before \

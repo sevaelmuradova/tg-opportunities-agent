@@ -955,6 +955,44 @@ async def latest_action(opportunity_id: int, user_id: str) -> str | None:
     return row["action"] if row else None
 
 
+def _norm_text(text: str) -> str:
+    """Letters and digits only, lowercase: forwarded/quoted text vs the stored raw_text (which has hidden
+    link URLs made visible, "Havola (https://...)") still share their plain lines."""
+    return re.sub(r"[\W_]+", "", text.lower())
+
+
+QUOTE_LINES = 6        # first long lines of the quoted post that are compared
+QUOTE_LINE_MIN = 15    # normalised chars for a line to count (skips "🔗", "@Channel", short labels)
+QUOTE_SCAN_LIMIT = 3000  # newest stored posts searched when the channel is unknown
+
+
+async def find_opportunity_by_text(text: str, channel: str | None = None) -> dict | None:
+    """The stored post a quoted/forwarded channel post is (id, title, is_opportunity), or None. Looked up
+    in code so the agent never has to guess an ID. Match: of the quote's first long lines, at least
+    min(2, n) appear in the stored text; the post with most matching lines wins (newest on a tie)."""
+    lines = [n for n in (_norm_text(line) for line in text.splitlines()) if len(n) >= QUOTE_LINE_MIN][:QUOTE_LINES]
+    if not lines:
+        return None
+    sql = "SELECT id, title, is_opportunity, raw_text FROM opportunities WHERE raw_text IS NOT NULL "
+    args: tuple = ()
+    if channel:
+        sql += "AND source_channel = ? COLLATE NOCASE "
+        args = (normalize_channel(channel),)
+    sql += f"ORDER BY id DESC LIMIT {QUOTE_SCAN_LIMIT}"
+    async with _connect() as db:
+        async with db.execute(sql, args) as cur:
+            rows = await cur.fetchall()
+    need, best, best_hits = min(2, len(lines)), None, 0
+    for row in rows:
+        stored = _norm_text(row["raw_text"])
+        hits = sum(line in stored for line in lines)
+        if hits >= need and hits > best_hits:
+            best, best_hits = row, hits
+    if best is None:
+        return None
+    return {"id": best["id"], "title": best["title"], "is_opportunity": bool(best["is_opportunity"])}
+
+
 async def get_opportunity_by_raw_text(raw_text: str) -> dict | None:
     """The stored opportunity for this exact post text (any channel, any user), or None."""
     async with _connect() as db:

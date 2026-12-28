@@ -2159,6 +2159,63 @@ async def test_saved_hides_closed() -> None:
           "Zero to One" not in text and "1 saved with a passed deadline hidden" in text)
 
 
+async def test_quoted_post_lookup() -> None:
+    print("\n30. A replied-to channel post gets its real ID from code (no guessed IDs)")
+    from telegram import Chat, InlineKeyboardButton, MessageOriginChannel
+
+    def opp(title, is_opp=True):
+        return OpportunityData(title=title, type="program", deadline_raw=None, eligibility_requirements=None,
+                               eligible_countries=[], education_level=[], eligible_fields=[], benefits=[],
+                               funding_details=None, country="UK", apply_url=None, application_fee=None,
+                               summary="x", is_opportunity=is_opp, original_language="uz", deadline_parsed=None)
+    stored = ("🎓 ESPR International Summer Camp 2027\n\n📍 Davlat: Buyuk Britaniya\n"
+              "Yosh toifasi: 16-19 yoshli yoshlar uchun bepul yozgi lager\n"
+              "🔗 Ro'yxatdan o'tish uchun: Havola (https://edugrants.uz/espr)\n"
+              "📌 Ro'yxatdan o'tishning so'nggi muddati: 18-yanvar\n@EduGrandsUz")
+    espr = await db.store_opportunity(opp("ESPR International Summer Camp 2027"), stored, "@EduGrandsUz")
+    congrats = await db.store_opportunity(opp("Tabriklaymiz", is_opp=False),
+                                          "Tabriklaymiz! G'oliblarimizni chin dildan tabriklaymiz va omad tilaymiz", "@EduGrandsUz")
+    # what Telegram gives for the forwarded post: hidden link text only, curly apostrophes
+    quoted = ("🎓 ESPR International Summer Camp 2027\n\n📍 Davlat: Buyuk Britaniya\n"
+              "Yosh toifasi: 16-19 yoshli yoshlar uchun bepul yozgi lager\n🔗 Ro’yxatdan o’tish uchun: Havola\n"
+              "📌 Ro’yxatdan o’tishning so’nggi muddati: 18-yanvar\n@EduGrandsUz")
+    found = await db.find_opportunity_by_text(quoted, "edugrandsuz")
+    check("forwarded text (links hidden, other apostrophes) finds the stored post", found and found["id"] == espr)
+    check("...also without knowing the channel", (await db.find_opportunity_by_text(quoted))["id"] == espr)
+    check("a post that isn't stored -> None",
+          await db.find_opportunity_by_text("Completely different programme in Japan\nApply by March for the fellowship") is None)
+    nf = await db.find_opportunity_by_text("Tabriklaymiz! G'oliblarimizni chin dildan tabriklaymiz va omad tilaymiz")
+    check("a stored non-opportunity is found and flagged", nf["id"] == congrats and nf["is_opportunity"] is False)
+
+    def reply_to(text, forwarded=False, bot_copy=False, from_bot=False):
+        update = make_update("what abt this program")
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("View in channel", url="https://t.me/x/1")]])
+        update.message.reply_to_message = SimpleNamespace(
+            text=text, caption=None, from_user=SimpleNamespace(is_bot=from_bot or bot_copy),
+            reply_markup=markup if bot_copy else None,
+            forward_origin=MessageOriginChannel(date=datetime.now(timezone.utc), message_id=7,
+                                                chat=Chat(id=-1001, type="channel", username="EduGrandsUz"))
+            if forwarded else None)
+        return update.message
+
+    tag = await bot.quoted_post_tag(reply_to(quoted, forwarded=True))
+    check("reply to a forwarded post -> tag with the real ID", f"stored opportunity #{espr}" in tag)
+    check("reply to the bot's copy of a post (View in channel) -> tag too",
+          f"#{espr}" in await bot.quoted_post_tag(reply_to(quoted, bot_copy=True)))
+    unknown = await bot.quoted_post_tag(reply_to("Brand new programme\nApply by March for this fellowship", forwarded=True))
+    check("unknown post -> 'no ID, never guess one'", "NOT in the bot's database" in unknown and "never" in unknown)
+    check("a normal bot reply / a message naming #ID / the user's own text -> no tag",
+          await bot.quoted_post_tag(reply_to("I have turned off your weekly digest.", from_bot=True)) == ""
+          and await bot.quoted_post_tag(reply_to(f"#{espr} ESPR", bot_copy=True)) == ""
+          and await bot.quoted_post_tag(reply_to(quoted)) == "")
+    update = make_update("what abt this program")
+    update.message = reply_to(quoted, forwarded=True)
+    with patch("bot.handle_message", AsyncMock(return_value="ok")) as agent_mock:
+        await bot.text_msg(update, make_context())
+    check("the agent receives the tag before the quoted text",
+          agent_mock.await_args.args[2].startswith(f"[BOT: this quoted post is stored opportunity #{espr}"))
+
+
 async def count_rows(table: str, user_id: str) -> int:
     import aiosqlite
     async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
@@ -2200,6 +2257,7 @@ async def main() -> None:
     await test_gemini_usage()
     await test_deadline_year()
     await test_saved_hides_closed()
+    await test_quoted_post_lookup()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

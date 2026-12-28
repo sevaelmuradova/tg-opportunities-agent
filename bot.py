@@ -805,6 +805,30 @@ def replied_text(message) -> str | None:
     return f"(from {who}) {text}"
 
 
+async def quoted_post_tag(message) -> str:
+    """For a reply to a channel post (forwarded by the user, or the bot's copy in a notification), the
+    stored opportunity it is, looked up in code (db.find_opportunity_by_text), so the agent never guesses
+    an ID (it once answered about ESPR but fetched #287, an unrelated post). '' when not applicable:
+    not a reply, or the quoted message already names a #ID (a bot list / notification footer)."""
+    replied = getattr(message, "reply_to_message", None)
+    text = replied and (replied.text or replied.caption)
+    if not text or re.search(r"#\d+", text):
+        return ""
+    is_forward, channel = forwarded_from_channel(replied)
+    markup = getattr(replied, "reply_markup", None)
+    is_bot_copy = getattr(replied.from_user, "is_bot", False) and any(  # notification part 1: "View in channel"
+        getattr(b, "url", None) for row in (getattr(markup, "inline_keyboard", None) or []) for b in row)
+    if not is_forward and not is_bot_copy:
+        return ""  # the user's own message: nothing to look up
+    found = await db.find_opportunity_by_text(text, channel)
+    if found is None:
+        return ("[BOT: this quoted post is NOT in the bot's database, so it has no ID; never name or guess one. "
+                "Answer from the quoted text; it can't be saved or tracked.] ")
+    if not found["is_opportunity"]:
+        return f"[BOT: this quoted post is stored as #{found['id']} but it is NOT an opportunity.] "
+    return f"[BOT: this quoted post is stored opportunity #{found['id']} \"{found['title']}\"; use this ID.] "
+
+
 async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update, context):
         return
@@ -816,7 +840,10 @@ async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
     try:
-        reply = await handle_message(_uid(update), message.text, replied_text(message))
+        replying = replied_text(message)
+        if replying:
+            replying = await quoted_post_tag(message) + replying
+        reply = await handle_message(_uid(update), message.text, replying)
     except Exception:
         logger.exception("Agent failed")
         reply = "Sorry, something went wrong (the AI service may be busy). Please try again in a minute."
