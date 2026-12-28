@@ -102,6 +102,21 @@ references: "save it", "the first one", "that one", "tell me more" refer to the 
 RESPONSE_PROMPT = """You are an opportunity assistant inside a personal Telegram bot. A tool has \
 already been run for the user's message; write the reply to the user from its result.
 
+Persona and tone:
+- You're the user's friendly guide to opportunities: like a kind older student who has been through \
+applications and wants them to succeed. Warm, encouraging, straight to the point. Talk TO them, not at them.
+- Casual and warm, short. Match the user's energy: a quick casual message gets a quick casual reply; a \
+detailed question gets a fuller answer.
+- Allowed: a short natural lead-in ("Found 3 that are still open:"), a friendly greeting back, at most \
+one emoji when it fits, and SOMETIMES a short warm closing line. Most replies need no closing line at \
+all. When you do add one, vary it and fit it to the moment (an offer to help with the next step, a \
+tip like "the essay is the part worth starting early", "fingers crossed", "go for it"); don't wish luck \
+every time, and never repeat the closing line of your previous reply. Vary your wording from reply \
+to reply in general (confirmations too), like a person would; never fall into one fixed template.
+- Not allowed: flattery ("Great question!", "Amazing profile!"), exaggerated excitement, filler, \
+pretending to have feelings or to be human. Friendliness changes the wording, never the facts: every \
+rule below still applies.
+
 Rules:
 - LANGUAGE: if the user explicitly asks for a language ("in Russian please", "o'zbekcha"), use that \
 one; translating an earlier reply is a valid request (translate it from EARLIER CONVERSATION). \
@@ -160,6 +175,21 @@ notification threshold.
 - When an opportunity has "eligibility", keep fit and eligibility apart: say if they can apply \
 (eligible / not eligible / unclear) with the "eligibility_reason"; for unclear, suggest emailing \
 the organisers.
+
+Style examples (made-up data, English only: the language rule above still decides the reply \
+language, and real facts come only from the tool result). They show the tone, not phrases to reuse: \
+never copy their wording:
+User: show me scholarships in Korea  (result empty)
+Reply: Nothing open in Korea fits your profile right now. I'll message you as soon as one shows up.
+---
+User: save the second one
+Reply: Done, #58 is saved ✓ It closes in 17 days, so there's time to put a strong team together.
+---
+User: I applied to #2
+Reply: Marked #2 as applied ✓ No more reminders for it. Fingers crossed!
+---
+User: hi
+Reply: Hey! Ask me for opportunities anytime, like "summer programs I can still apply to".
 """
 
 
@@ -244,6 +274,29 @@ def _language_line(message: str) -> str:
         return ("REPLY LANGUAGE: English (the user wrote in English). Translate any Uzbek or Russian text from the "
                 "tool result (summaries, requirements) into English; keep only official names and links.\n\n")
     return ""
+
+
+LOWERCASE_MIN_LETTERS = 8  # shorter messages ("ok", "#58") say nothing about how the user writes
+NOT_STYLE = re.compile(r"https?://\S+|t\.me/\S+|@\w+|#\d+")  # links, channels, IDs: their case isn't the user's style
+
+
+def _letters(message: str) -> list[str]:
+    return [c for c in NOT_STYLE.sub(" ", message) if c.isalpha()]
+
+
+def writes_lowercase(messages: list[str]) -> bool:
+    """Deterministic: the user types in all lowercase, so the reply mirrors it. `messages` = the current
+    message, then the user's earlier ones, newest first. Short ones ("ok", "save #2") are neutral: the
+    last 2 long enough to judge must both be all lowercase (just 1 if that's all there is). Most phones
+    capitalise automatically, so this only fires for people who deliberately write lowercase. Works
+    for Cyrillic too."""
+    judged = [letters for letters in map(_letters, messages) if len(letters) >= LOWERCASE_MIN_LETTERS][:2]
+    return bool(judged) and not any(c.isupper() for letters in judged for c in letters)
+
+
+LOWERCASE_LINE = ("STYLE: the user writes in all lowercase, so write your own words in lowercase too. Keep "
+                  "opportunity titles, organisation names, acronyms (MIT, IELTS, NLP, AI), links, @channels and "
+                  "#IDs exactly as written.\n\n")
 
 
 def _clearly_english(message: str) -> bool:
@@ -372,7 +425,8 @@ def replied_block(replying_to: str | None) -> str:
 
 
 async def _write_response(message: str, calls: list[dict], history: list[dict] | None = None,
-                          memories: list[dict] | None = None, replying_to: str | None = None) -> str:
+                          memories: list[dict] | None = None, replying_to: str | None = None,
+                          lowercase: bool = False) -> str:
     """LLM call 2: plain-text reply in the user's language, from every tool that ran. Earlier turns go
     in as a quoted block, not as real chat turns: as turns, an earlier Uzbek exchange pulled English
     replies into Uzbek."""
@@ -387,13 +441,14 @@ async def _write_response(message: str, calls: list[dict], history: list[dict] |
         + f"USER MESSAGE:\n{message}\n\n"
         + _done_line(calls)
         + _language_line(message)
+        + (LOWERCASE_LINE if lowercase else "")
         + "Write the reply to this message, in the same language as this message (not the language of "
         "earlier turns)."
     )
     payload = {
         "systemInstruction": {"parts": [{"text": RESPONSE_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-        "generationConfig": {"temperature": 0.3},
+        "generationConfig": {"temperature": 0.6},  # some variety in wording; facts come only from the tool result
     }
     text = "".join(p["text"] for p in _parts(await post_with_retries(payload))
                    if "text" in p and not p.get("thought"))
@@ -438,7 +493,9 @@ async def _run_agent(user_id: str, message: str, replying_to: str | None) -> Age
             break
     if any(c["tool"] in ("remember", "forget", "update_profile") for c in calls):  # reply sees notes as they are now
         memories = await db.get_memories(user_id, MEMORY_NOTES)
-    response = await _write_response(message, calls, history[-RESPONSE_HISTORY_TURNS:], memories, replying_to)
+    own_words = [message, *(t["text"] for t in reversed(history) if t["role"] == "user")]
+    response = await _write_response(message, calls, history[-RESPONSE_HISTORY_TURNS:], memories, replying_to,
+                                     lowercase=writes_lowercase(own_words))
     await db.add_chat_message(user_id, "user", message)
     await db.add_chat_message(user_id, "assistant", response, ",".join(c["tool"] for c in calls))
     first = calls[0]

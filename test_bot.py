@@ -2216,6 +2216,29 @@ async def test_quoted_post_lookup() -> None:
           agent_mock.await_args.args[2].startswith(f"[BOT: this quoted post is stored opportunity #{espr}"))
 
 
+async def test_friendly_replies() -> None:
+    print("\n29. Friendlier replies: persona + lowercase mirroring")
+    import agent
+    lc = agent.writes_lowercase
+    check("all-lowercase messages -> lowercase reply",
+          lc(["any hackathons for me this month?", "hi can u help me find stuff"]))
+    check("lowercase Cyrillic counts too", lc(["грантлар борми шу ойда"]))
+    check("normal capitalisation -> default", not lc(["Any hackathons this month?"]))
+    check("one capitalised recent message -> default (how they USUALLY write)",
+          not lc(["any hackathons this month?", "Hi, can you help me?"]))
+    check("short messages alone say nothing ('ok', 'save #58')", not lc(["ok"]) and not lc(["save #58"]))
+    check("short messages are neutral: 'save #2' from a lowercase writer stays lowercase",
+          lc(["save #2", "ok", "any research programs for me?", "hi can u help me find stuff"]))
+    check("only the last 2 judged messages count (older capitals forgotten)",
+          lc(["any research programs for me?", "hi can u help me find stuff", "Hello, I Was Formal Before"]))
+    check("capitals inside links/@channels don't count",
+          lc(["whats new on @EduGrandsUz see https://Example.com/AbC"]))
+
+    check("reply prompt: friendly persona, no flattery, varied closings",
+          "Persona and tone" in agent.RESPONSE_PROMPT and "Great question!" in agent.RESPONSE_PROMPT
+          and "don't wish luck" in agent.RESPONSE_PROMPT)
+
+
 async def count_rows(table: str, user_id: str) -> int:
     import aiosqlite
     async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
@@ -2257,6 +2280,7 @@ async def main() -> None:
     await test_gemini_usage()
     await test_deadline_year()
     await test_saved_hides_closed()
+    await test_friendly_replies()
     await test_quoted_post_lookup()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
