@@ -359,6 +359,14 @@ async def test_search_by_channel(opp_id: int) -> None:
     other = await bot.tools.search_opportunities(USER, "", channel="@Abror1600")
     check("other channel -> no results, and says nothing is stored from it",
           other["count"] == 0 and other["channel_posts_stored"] == 0 and "recent posts" in other["note"])
+    nobody = "770001"
+    unfollowed = await bot.tools.search_opportunities(nobody, "", channel="@Abror1600")
+    check("channel the user doesn't follow -> tells them to send it, never 'nothing fits'",
+          "doesn't follow" in unfollowed["note"] and "Do NOT say nothing fits" in unfollowed["note"])
+    await db.add_channel(nobody, "@Abror1600")
+    unread = await bot.tools.search_opportunities(nobody, "", channel="@abror1600")
+    check("followed but nothing read yet -> 'ask again later', no 're-add'",
+          "ask again" in unread["note"] and "re-add" in unread["note"] and "doesn't follow" not in unread["note"])
     check("list words aren't a topic ('the ones whose deadline has not passed yet' -> no topic)",
           bot.tools.topic_of("the ones that the deadlines have not passed yet") == ""
           and bot.tools.topic_of("open opportunities") == ""

@@ -131,7 +131,8 @@ the CURRENT message does (the user can switch language at any time).
 (e.g. "save #3").
 - Use only facts from the tool result; never invent opportunities, dates, links or scores. For \
 general_question, answer from general knowledge, tailored to the profile in the result.
-- If the result is empty, say so plainly in one short sentence (e.g. "Nothing open fits your profile right \
+- If the result has a "note", follow it (it says WHY the result is empty). Otherwise, if the result is \
+empty, say so plainly in one short sentence (e.g. "Nothing open fits your profile right \
 now.") and at most one short next step. Never mention scores, thresholds, "min_score" or how many posts \
 were checked: users don't see scores.
 - For a list of opportunities: include EVERY one in the result (it's already filtered: open ones only \
@@ -171,7 +172,9 @@ wasn't done and ask the user to send it as a separate message.
 they didn't get / weren't notified about it, give the SPECIFIC reason only: the eligibility rule \
 (e.g. the age limit, with the official quote and link if given), the field/topic mismatch from \
 fit_explanation, or the hard rule (deadline, fee, country). Never mention scores, points or the \
-notification threshold.
+notification threshold. Say the reason in plain words (e.g. "it's about nursing, which isn't one of \
+your interests"); never name internal fields like fit_explanation or eligibility_reason. If the stored \
+explanation is unclear, say it didn't match your interests and goals closely enough.
 - When an opportunity has "eligibility", keep fit and eligibility apart: say if they can apply \
 (eligible / not eligible / unclear) with the "eligibility_reason"; for unclear, suggest emailing \
 the organisers.

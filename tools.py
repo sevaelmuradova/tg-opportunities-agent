@@ -92,9 +92,14 @@ async def search_opportunities(user_id: str, query: str = "", type: str | None =
             note = (f"A scan of the recent posts of {channel} is still running ({stored} posts processed so "
                     "far), so results are incomplete. Tell the user to ask again in a few minutes.")
             out["scan_in_progress"] = True
+        elif channel.lower() not in {c.lower() for c in await db.get_user_channels(user_id)}:
+            note = (f"The user doesn't follow {channel} in the bot, so nothing from it has been read for them. "
+                    f"Tell them to send {channel} here to add it (its recent posts are then read in a few "
+                    "minutes). Do NOT say nothing fits.")
         elif not stored:
-            note = (f"No posts from {channel} have been processed yet. Chat can't fetch channel history; "
-                    "re-adding the channel in /channels scans its recent posts (takes a few minutes).")
+            note = (f"No posts from {channel} have been read yet (recent posts are read in the background after "
+                    "a channel is added; it takes a few minutes). Tell the user to ask again a bit later. Do NOT "
+                    "say nothing fits, and don't tell them to re-add the channel.")
         elif not results:
             note = (f"None of the open posts from {channel} fit this user's profile. Say just that in one "
                     "short sentence (e.g. 'Nothing open from @X fits your profile right now.'): no scores, "
