@@ -523,11 +523,14 @@ async def saved_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update, context):
         return
     result = await tools.get_saved(_uid(update))
+    closed = result["closed_count"]
+    hidden = f"\n\n({closed} saved with a passed deadline hidden.)" if closed else ""
     if not result["count"]:
-        await update.message.reply_text("You haven't saved anything yet. Tap Save under a notification.")
+        await update.message.reply_text(("No open saved opportunities." + hidden) if closed
+                                        else "You haven't saved anything yet. Tap Save under a notification.")
         return
     body = "\n\n".join(format_opportunity_line(o) for o in result["opportunities"])
-    await _send(update.message, f"Saved ({result['count']}):\n\n{body}")
+    await _send(update.message, f"Saved ({result['count']}):\n\n{body}{hidden}")
 
 
 async def deadlines_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -70,7 +70,15 @@ FUNCTION_DECLARATIONS = [
     },
     {
         "name": "get_saved",
-        "description": "List the opportunities the user has saved.",
+        "description": "List the opportunities the user has saved that are still open (deadline not passed; "
+        "closed ones are hidden and counted).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "include_closed": {"type": "BOOLEAN", "nullable": True,
+                                   "description": "true only if the user asks for past/expired/closed saved ones too."},
+            },
+        },
     },
     {
         "name": "get_deadlines",

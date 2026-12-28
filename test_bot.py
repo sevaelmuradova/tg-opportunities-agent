@@ -2121,6 +2121,44 @@ async def test_deadline_year() -> None:
     conn.close()
 
 
+async def test_saved_hides_closed() -> None:
+    print("\n28. Saved list hides opportunities whose deadline passed")
+    import tools
+    uid, today = "880001", date.today()
+
+    async def seed(title, deadline):
+        opp = OpportunityData(title=title, type="competition", deadline_raw=str(deadline) if deadline else None,
+                              eligibility_requirements=None, eligible_countries=[], education_level=[],
+                              eligible_fields=[], benefits=[], funding_details=None, country="online",
+                              apply_url="https://apply.example", application_fee=None, summary="x",
+                              is_opportunity=True, original_language="en", deadline_parsed=deadline)
+        opp_id = await db.store_opportunity(opp, f"saved-closed seed {title}", "@EduGrandsUz")
+        await db.record_action(opp_id, uid, "saved")
+        return opp_id
+
+    passed = await seed("Zero to One Hackathon", today - timedelta(days=14))
+    due_today = await seed("Due today", today)
+    later = await seed("Fintech Incubator", today + timedelta(days=13))
+    no_deadline = await seed("Rolling program", None)
+    r = await tools.get_saved(uid)
+    ids = [o["id"] for o in r["opportunities"]]
+    check("a passed deadline is hidden from the saved list", passed not in ids and r["closed_count"] == 1)
+    check("due today, later and no-deadline ones stay", {due_today, later, no_deadline} <= set(ids))
+    check("days_left is computed in code", next(o for o in r["opportunities"] if o["id"] == later)["days_left"] == 13)
+    check("the reply is told closed ones are hidden", "hidden" in r.get("note", ""))
+    r = await tools.get_saved(uid, include_closed=True)
+    check("include_closed lists the passed one, marked closed",
+          [o["id"] for o in r["closed"]] == [passed] and r["closed"][0]["status"] == "deadline passed")
+    d = await tools.get_opportunity_details(uid, passed)
+    check("details say closed in code", d["opportunity"]["deadline_status"].startswith("closed"))
+    real_get_saved = tools.get_saved
+    with patch("bot.tools.get_saved", lambda _uid: real_get_saved(uid)), patch("bot._send", AsyncMock()) as send:
+        await bot.saved_cmd(make_update("/saved"), make_context())
+    text = send.call_args.args[1]
+    check("/saved hides it and says so",
+          "Zero to One" not in text and "1 saved with a passed deadline hidden" in text)
+
+
 async def count_rows(table: str, user_id: str) -> int:
     import aiosqlite
     async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
@@ -2161,6 +2199,7 @@ async def main() -> None:
     await test_channel_onboarding()
     await test_gemini_usage()
     await test_deadline_year()
+    await test_saved_hides_closed()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

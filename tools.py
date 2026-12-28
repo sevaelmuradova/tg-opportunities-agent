@@ -96,17 +96,41 @@ async def search_opportunities(user_id: str, query: str = "", type: str | None =
             note = (f"No posts from {channel} have been processed yet. Chat can't fetch channel history; "
                     "re-adding the channel in /channels scans its recent posts (takes a few minutes).")
         elif not results:
-            note = (f"{stored} posts from {channel} have been processed, but none scored {min_score} or "
-                    "more for this user's profile (or they were dismissed).")
+            note = (f"None of the open posts from {channel} fit this user's profile. Say just that in one "
+                    "short sentence (e.g. 'Nothing open from @X fits your profile right now.'): no scores, "
+                    "thresholds or post counts.")
         else:
             note = f"Searched the {stored} processed posts from {channel}."
         out |= {"channel": channel, "channel_posts_stored": stored, "note": note}
     return out
 
 
-async def get_saved(user_id: str) -> dict:
+def is_closed(opp: dict, today: date | None = None) -> bool:
+    """Deadline passed (in code, not by the model). No deadline = open."""
+    return bool(opp.get("deadline_parsed")) and opp["deadline_parsed"][:10] < (today or date.today()).isoformat()
+
+
+def _with_days_left(opp: dict, today: date) -> dict:
+    item = _brief(opp)
+    if opp.get("deadline_parsed"):
+        item["days_left"] = (date.fromisoformat(opp["deadline_parsed"][:10]) - today).days
+    return item
+
+
+async def get_saved(user_id: str, include_closed: bool | None = False) -> dict:
+    """Open saved posts only (deadline passed = hidden, counted in closed_count), unless include_closed."""
+    today = date.today()
     saved = await db.get_saved_opportunities(user_id)
-    return {"count": len(saved), "opportunities": [_brief(o) for o in saved]}
+    open_ = [o for o in saved if not is_closed(o, today)]
+    closed = [o for o in saved if is_closed(o, today)]
+    result = {"today": today.isoformat(), "count": len(open_),
+              "opportunities": [_with_days_left(o, today) for o in open_], "closed_count": len(closed)}
+    if include_closed:
+        result["closed"] = [{**_brief(o), "status": "deadline passed"} for o in closed]
+    elif closed:
+        result["note"] = (f"{len(closed)} saved one(s) whose deadline passed are hidden; "
+                          "say so in one line (the user can ask to see them).")
+    return result
 
 
 async def get_deadlines(user_id: str, days: int = 7) -> dict:
@@ -129,6 +153,9 @@ async def get_opportunity_details(user_id: str, opportunity_id: int, source: str
         return {"error": str(exc)}
     await db.record_event(opp["id"], user_id, "details_viewed", source)
     opp.pop("raw_text", None)  # the structured fields already cover it; keeps the prompt small
+    if opp.get("deadline_parsed"):
+        opp["deadline_status"] = "closed (deadline passed)" if is_closed(opp) else (
+            f"open, {(date.fromisoformat(opp['deadline_parsed'][:10]) - date.today()).days} days left")
     return {"opportunity": opp, "your_match": await _match_summary(user_id, opp["id"])}
 
 
