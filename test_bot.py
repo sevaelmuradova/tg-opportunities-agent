@@ -623,7 +623,7 @@ async def test_reminders() -> None:
     check("no alert for: 40 days out, saved minutes ago, saved-then-dismissed",
           not any(t in texts[0] for t in ("Far Away", "Just Saved", "Dismissed Camp")))
     markup = fake.send_message.call_args.kwargs["reply_markup"]
-    check("alert has [I applied ✓] [Details] buttons",
+    check("alert has [I applied] [Details] buttons",
           [b[1] for b in buttons(markup)] == [f"applied:{livops}", f"details:{livops}"])
     fake.reset_mock()
     await reminders.check_once(fake, morning + timedelta(hours=3))
@@ -2174,7 +2174,7 @@ async def test_saved_hides_closed() -> None:
 
 
 async def test_friendly_replies() -> None:
-    print("\n29. Friendlier replies: persona + lowercase mirroring")
+    print("\n29. Friendlier replies: lowercase mirroring + #ID detail buttons")
     import agent
     lc = agent.writes_lowercase
     check("all-lowercase messages -> lowercase reply",
@@ -2191,9 +2191,54 @@ async def test_friendly_replies() -> None:
     check("capitals inside links/@channels don't count",
           lc(["whats new on @EduGrandsUz see https://Example.com/AbC"]))
 
-    check("reply prompt: friendly persona, no flattery, varied closings",
-          "Persona and tone" in agent.RESPONSE_PROMPT and "Great question!" in agent.RESPONSE_PROMPT
-          and "don't wish luck" in agent.RESPONSE_PROMPT)
+    calls = [{"tool": "search_opportunities", "args": {}, "result": {"opportunities": [
+        {"id": 302, "title": "Fintech"}, {"id": 58, "title": "Zero to One"}, {"id": 2, "title": "Cosmo"}]}}]
+    reply = "Found 3:\n#58 Zero to One\n#302 Fintech\n#2 Cosmo\nand #999 which I made up, #58 again"
+    check("buttons = #IDs in the reply AND in the result, reply order, no repeats",
+          agent.opportunity_ids(calls, reply) == [58, 302, 2])
+    check("memory notes / reminders (no title) never become buttons",
+          agent.opportunity_ids([{"result": {"notes": [{"id": 7, "text": "x"}]}}], "#7") == [])
+    many = [{"result": {"opportunities": [{"id": i, "title": "t"} for i in range(1, 16)]}}]
+    check("at most 10 buttons", len(agent.opportunity_ids(many, " ".join(f"#{i}" for i in range(1, 16)))) == 10)
+    kb = bot.details_keyboard([58, 302, 2, 7, 9])
+    check("buttons in rows of 4, each opening details",
+          [len(r) for r in kb.inline_keyboard] == [4, 1]
+          and kb.inline_keyboard[0][0].callback_data == "details:58" and kb.inline_keyboard[0][0].text == "#58")
+    check("no IDs -> no keyboard", bot.details_keyboard([]) is None)
+
+    async def fake_agent(user_id, text, replying_to=None, buttons_out=None):
+        buttons_out.extend([58, 302])
+        return "Found 2: #58 and #302"
+    update = make_update("any hackathons?")
+    with patch("bot.handle_message", fake_agent), patch("bot._send", AsyncMock()) as send:
+        await bot.text_msg(update, make_context())
+    markup = send.call_args.kwargs["reply_markup"]
+    check("chat reply carries the #ID buttons", [b.text for b in markup.inline_keyboard[0]] == ["#58", "#302"])
+    with patch("bot.handle_message", AsyncMock(side_effect=RuntimeError("503"))), \
+            patch("bot._send", AsyncMock()) as send:
+        await bot.text_msg(make_update("any hackathons?"), make_context())
+    check("error reply has no buttons", send.call_args.kwargs["reply_markup"] is None)
+    uid = str(USER_ID)
+    opp = OpportunityData(title="Card test", type="program", deadline_raw=None, eligibility_requirements=None,
+                          eligible_countries=[], education_level=[], eligible_fields=[], benefits=[],
+                          funding_details=None, country="online", apply_url=None, application_fee=None,
+                          summary="x", is_opportunity=True, original_language="en", deadline_parsed=None)
+    card_id = await db.store_opportunity(opp, "details card test", "@EduGrandsUz")
+
+    async def tap_details():
+        upd = make_update(callback_data=f"details:{card_id}")
+        with patch("bot._send", AsyncMock()) as send:
+            await bot.button(upd, make_context())
+        return [t for t, _, _ in buttons(send.call_args.kwargs["reply_markup"])]
+
+    check("details card (from a #ID button) has Save + Dismiss + Applied, no extra Details",
+          await tap_details() == ["Save", "Dismiss", "I applied"])
+    await db.record_action(card_id, uid, "saved")
+    check("saved -> card shows ✓ Saved + Applied", await tap_details() == ["✓ Saved", "Dismiss", "I applied"])
+    await db.record_action(card_id, uid, "applied")
+    check("applied -> card shows ✓ Applied only", await tap_details() == ["✓ Applied"])
+    check("reply prompt: no field-by-field lists, no flattery",
+          "NOT field by field" in agent.RESPONSE_PROMPT and "Great question!" in agent.RESPONSE_PROMPT)
 
 
 async def test_quoted_post_lookup() -> None:

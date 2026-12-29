@@ -173,7 +173,12 @@ user asked, say you couldn't do it and ask them to rephrase.
 wasn't done and ask the user to send it as a separate message.
 - Channel management (no tool can do it): to add a channel, send its @username or t.me link (e.g. \
 "add @X" works too); /channels lists and removes channels. Never claim a channel was added or removed.
-- Short and scannable: plain text for Telegram, short lines or "-" lists, no tables, no headings.
+- Short and scannable: plain text for Telegram, no tables, no headings.
+- Opportunity lists: NOT field by field (no "Type: / Country: / Summary:" lines). Each item = two \
+short lines separated from the next by a blank line: "#ID Title, place" then "closes <day month> \
+(<N> days left). <one short sentence on what it is>". No deadline -> "no deadline stated". Buttons \
+with each #ID are added under your message automatically, so don't paste long details or every link; \
+the user taps a button or asks "tell me more about #ID" for the full details.
 - Which items of a post or list fit the user: name only the ones that fit; the rest get one short \
 line ("the others don't fit your profile"), no reasons. Give the reason for a non-fit only when the \
 user asks why (owner's choice).
@@ -194,6 +199,17 @@ the organisers.
 Style examples (made-up data, English only: the language rule above still decides the reply \
 language, and real facts come only from the tool result). They show the tone, not phrases to reuse: \
 never copy their wording:
+User: any hackathons?
+Reply: Found 2 that are still open:
+
+#58 Zero to One AI Hackathon, Tashkent
+closes 14 Jan (17 days left). 48-hour build, 48M UZS prize pool.
+
+#2 Cosmo Hacks, online
+closes 18 Jan (21 days left). Month-long, teams up to 4.
+
+Want me to save one?
+---
 User: show me scholarships in Korea  (result empty)
 Reply: Nothing open in Korea fits your profile right now. I'll message you as soon as one shows up.
 ---
@@ -312,6 +328,32 @@ def writes_lowercase(messages: list[str]) -> bool:
 LOWERCASE_LINE = ("STYLE: the user writes in all lowercase, so write your own words in lowercase too. Keep "
                   "opportunity titles, organisation names, acronyms (MIT, IELTS, NLP, AI), links, @channels and "
                   "#IDs exactly as written.\n\n")
+
+
+def opportunity_ids(calls: list[dict], reply: str, limit: int = 10) -> list[int]:
+    """#IDs to put as Details buttons under the reply: mentioned in the reply AND present in a tool
+    result (an opportunity = a dict with "id" and "title"), in the reply's order. The model can't add a
+    button for an opportunity that wasn't in the results."""
+    found: set[int] = set()
+
+    def walk(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("id"), int) and "title" in value:
+                found.add(value["id"])
+            for v in value.values():
+                walk(v)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v)
+
+    for call in calls:
+        walk(call.get("result"))
+    ids: list[int] = []
+    for m in re.finditer(r"#(\d+)", reply):
+        opp_id = int(m.group(1))
+        if opp_id in found and opp_id not in ids:
+            ids.append(opp_id)
+    return ids[:limit]
 
 
 def _clearly_english(message: str) -> bool:
@@ -463,7 +505,7 @@ async def _write_response(message: str, calls: list[dict], history: list[dict] |
     payload = {
         "systemInstruction": {"parts": [{"text": RESPONSE_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-        "generationConfig": {"temperature": 0.6},  # some variety in wording; facts come only from the tool result
+        "generationConfig": {"temperature": 0.6}  # some variety in wording; facts come only from the tool result,
     }
     text = "".join(p["text"] for p in _parts(await post_with_retries(payload))
                    if "text" in p and not p.get("thought"))
@@ -517,6 +559,11 @@ async def _run_agent(user_id: str, message: str, replying_to: str | None) -> Age
     return AgentTurn(tool=first["tool"], args=first["args"], result=first["result"], response=response, calls=calls)
 
 
-async def handle_message(user_id: str, message: str, replying_to: str | None = None) -> str:
-    """Main entry point: user's message in, agent's reply out."""
-    return (await run_agent(user_id, message, replying_to)).response
+async def handle_message(user_id: str, message: str, replying_to: str | None = None,
+                         buttons_out: list[int] | None = None) -> str:
+    """Main entry point: user's message in, agent's reply out. If `buttons_out` is given, it's filled
+    with the opportunity #IDs to show as Details buttons under the reply (see opportunity_ids)."""
+    turn = await run_agent(user_id, message, replying_to)
+    if buttons_out is not None:
+        buttons_out.extend(opportunity_ids(turn.calls, turn.response))
+    return turn.response

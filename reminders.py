@@ -41,7 +41,7 @@ def _when(days_left: int) -> str:
 
 
 def reminder_keyboard(opp_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("I applied ✓", callback_data=f"applied:{opp_id}"),
+    return InlineKeyboardMarkup([[InlineKeyboardButton("I applied", callback_data=f"applied:{opp_id}"),
                                   InlineKeyboardButton("Details", callback_data=f"details:{opp_id}")]])
 
 

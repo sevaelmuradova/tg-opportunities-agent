@@ -108,14 +108,26 @@ DISMISS_REASON_LABELS = {"field": "Not my field", "cost": "Too expensive", "elig
                          "known": "Seen it already"}
 
 
-def action_keyboard(opp_id: int, state: str | None = None, ask_reason: bool = False) -> InlineKeyboardMarkup:
-    """[Save] [Dismiss] [Details]; the chosen action is shown as done. ask_reason adds a one-tap
-    'why?' after Dismiss (optional for the user, but it's the most useful feedback for learning)."""
+def action_keyboard(opp_id: int, state: str | None = None, ask_reason: bool = False,
+                    details: bool = True) -> InlineKeyboardMarkup:
+    """[Save] [Dismiss] [Details]; the chosen action is shown as done; once saved, an [Applied] button
+    (stops its deadline alerts; on the details card always). ask_reason adds a one-tap 'why?' after Dismiss (optional for the user,
+    but it's the most useful feedback for learning). details=False on the details card itself."""
+    if state == "applied":
+        row = [InlineKeyboardButton("✓ Applied", callback_data="noop")]
+        if details:
+            row.append(InlineKeyboardButton("Details", callback_data=f"details:{opp_id}"))
+        return InlineKeyboardMarkup([row])
     save = InlineKeyboardButton("✓ Saved" if state == "saved" else "Save",
                                 callback_data="noop" if state == "saved" else f"save:{opp_id}")
     dismiss = InlineKeyboardButton("Dismissed" if state == "dismissed" else "Dismiss",
                                    callback_data="noop" if state == "dismissed" else f"dismiss:{opp_id}")
-    rows = [[save, dismiss, InlineKeyboardButton("Details", callback_data=f"details:{opp_id}")]]
+    row = [save, dismiss]
+    if details:
+        row.append(InlineKeyboardButton("Details", callback_data=f"details:{opp_id}"))
+    rows = [row]
+    if state == "saved" or not details:  # the details card always offers it (no need to save first)
+        rows.append([InlineKeyboardButton("I applied", callback_data=f"applied:{opp_id}")])
     if ask_reason:
         reasons = [InlineKeyboardButton(label, callback_data=f"why:{opp_id}:{code}")
                    for code, label in DISMISS_REASON_LABELS.items()]
@@ -1000,15 +1012,29 @@ async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _ask_feedback_mode(message, context, message.text)
         return
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+    ids: list[int] = []
     try:
         replying = replied_text(message)
         if replying:
             replying = await quoted_post_tag(message) + replying
-        reply = await handle_message(_uid(update), message.text, replying)
+        reply = await handle_message(_uid(update), message.text, replying, buttons_out=ids)
     except Exception:
         logger.exception("Agent failed")
-        reply = "Sorry, something went wrong (the AI service may be busy). Please try again in a minute."
-    await _send(message, reply or "Sorry, I couldn't process that. Try again.")
+        reply, ids = "Sorry, something went wrong (the AI service may be busy). Please try again in a minute.", []
+    await _send(message, reply or "Sorry, I couldn't process that. Try again.",
+                reply_markup=details_keyboard(ids) if reply else None)
+
+
+DETAILS_PER_ROW = 4
+
+
+def details_keyboard(ids: list[int]) -> InlineKeyboardMarkup | None:
+    """One "#ID" button per opportunity in a chat reply; tap = the same details card as a notification's
+    Details button (no AI call)."""
+    if not ids:
+        return None
+    buttons = [InlineKeyboardButton(f"#{i}", callback_data=f"details:{i}") for i in ids]
+    return InlineKeyboardMarkup([buttons[k:k + DETAILS_PER_ROW] for k in range(0, len(buttons), DETAILS_PER_ROW)])
 
 
 # ---------------------------------------------------------------- inline buttons
@@ -1041,8 +1067,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif kind == "details":
         await query.answer()
         result = await tools.get_opportunity_details(user_id, int(value), source="button")
-        text = result["error"] if "error" in result else format_details(result["opportunity"])
-        await _send(query.message, text)
+        if "error" in result:
+            await _send(query.message, result["error"])
+            return
+        state = await db.latest_action(int(value), user_id)  # the card shows what they already did
+        await _send(query.message, format_details(result["opportunity"]),
+                    reply_markup=action_keyboard(int(value), state, details=False))
     elif kind == "applied":  # from a reminder: stops its deadline alerts
         result = await tools.mark_applied(user_id, int(value))
         if "error" in result:
