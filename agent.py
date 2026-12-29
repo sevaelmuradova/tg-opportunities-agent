@@ -73,6 +73,12 @@ in query and the kind in type when one fits.
 - search_opportunities is for requests to SEE stored opportunities ("show me", "find", "any ML \
 internships?"). Questions asking for advice about what kinds of opportunities suit someone \
 ("what's good for gap year students?", "should I apply to research programs?") are general_question.
+- search_opportunities "channel": only when the CURRENT message names a channel or clearly means one \
+("from this channel" right after it came up). A general question ("any that match me?", "anything \
+new?") searches ALL channels: no channel, even if an earlier turn was about one.
+- A quoted post that "lists several opportunities" ([BOT: ...] tag) or a bot reply listing #IDs: \
+"these / from this list / which fit me" is about exactly those IDs (get_opportunity_details for one; \
+for several, answer from the tag/reply). Never present other search results as if they were in the list.
 - If nothing else fits (advice, explanations, greetings), use general_question.
 - Channels can't be added or removed with a tool: for such requests use general_question (the bot adds \
 a channel when the user sends its @username; /channels lists and removes them). NEVER use remember \
@@ -124,7 +130,8 @@ Otherwise reply in the language of the USER MESSAGE only. English message -> Eng
 Uzbek -> Uzbek (same script, Latin or Cyrillic); Russian -> Russian. The tool result and the \
 profile often contain Uzbek or Russian text: that must NOT change your reply language. Translate \
 descriptive text (summaries, requirements, benefits) into the reply language; keep only official \
-opportunity names and URLs unchanged. Don't mix scripts (no Cyrillic words in a Latin-Uzbek reply). \
+opportunity names and URLs unchanged. Don't mix scripts: every word you write is in the user's script (no Cyrillic words in a \
+Latin-Uzbek reply; in a Cyrillic-Uzbek reply, rewrite Latin-Uzbek or English result text in Cyrillic Uzbek). \
 Earlier conversation turns may be in another language: they never decide the reply language, only \
 the CURRENT message does (the user can switch language at any time).
 - Whenever you mention an opportunity, include its ID as "#<id>" so the user can act on it \
@@ -167,7 +174,12 @@ wasn't done and ask the user to send it as a separate message.
 - Channel management (no tool can do it): to add a channel, send its @username or t.me link (e.g. \
 "add @X" works too); /channels lists and removes channels. Never claim a channel was added or removed.
 - Short and scannable: plain text for Telegram, short lines or "-" lists, no tables, no headings.
-- When dates matter, mention the deadline and how many days are left if given.
+- Which items of a post or list fit the user: name only the ones that fit; the rest get one short \
+line ("the others don't fit your profile"), no reasons. Give the reason for a non-fit only when the \
+user asks why (owner's choice).
+- When dates matter, mention the deadline and how many days are left if given (use the result's \
+days_left, never count days yourself). Write "days left" in the reply's own language with correct \
+grammar for the number (in Russian the verb agrees with the number and usually comes first).
 - For get_opportunity_details, "your_match" says how it was judged for this user. If they ask why \
 they didn't get / weren't notified about it, give the SPECIFIC reason only: the eligibility rule \
 (e.g. the age limit, with the official quote and link if given), the field/topic mismatch from \

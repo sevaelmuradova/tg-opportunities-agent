@@ -13,6 +13,7 @@ Run: .venv/bin/python test_personas.py          (~60 scoring calls, one per pair
      .venv/bin/python test_personas.py --batch  (~10: all six people per post in one call, like the monitor)
 """
 import asyncio
+from datetime import date, timedelta
 import sys
 from collections import defaultdict
 
@@ -52,7 +53,9 @@ PEOPLE = {
 
 
 def opp(title, type_, fields, requirements, summary, education=(), fee=None, countries=("worldwide",)):
-    return OpportunityData(title=title, type=type_, deadline_raw=None, deadline_parsed=None,
+    # a future deadline: these posts test fit/eligibility; a post with no deadline isn't notified at all
+    return OpportunityData(title=title, type=type_, deadline_raw="in 60 days",
+                           deadline_parsed=date.today() + timedelta(days=60),
                            eligibility_requirements=requirements, eligible_countries=list(countries),
                            education_level=list(education), eligible_fields=fields, benefits=[], funding_details=None,
                            country="various", apply_url=None, application_fee=fee, summary=summary,

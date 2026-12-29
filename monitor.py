@@ -27,6 +27,7 @@ from duplicates import notified_twin
 import learning
 import pause
 from matcher import should_notify
+import pipeline
 from pipeline import process_post, process_post_many
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ _ENTITY_TYPES = {
 
 
 CUSTOM_LETTER = "[?]"  # a custom emoji drawn as a letter; extract.py's prompt explains it
+FETCH_TIMEOUT = 10  # seconds for fetching one post a user forwarded
 
 
 def expand_links(text: str, entities: list | None, reply_markup=None) -> str:
@@ -149,6 +151,11 @@ async def _process_for(subscribers: list[str], text: str, channel: str, post_dat
     return await process_post_many(text, channel, subscribers, post_date=post_date)
 
 
+def units_of(result: dict) -> list[dict]:
+    """The opportunities of one post's result: itself, or each item of a list post (pipeline._combine)."""
+    return result.get("items") or [result]
+
+
 async def is_repost(result: dict, user_id: str) -> bool:
     """The same opportunity, posted again in other words, that this user was already notified about
     (duplicates.py). A post that moved a save (extends_saved) is always sent."""
@@ -206,25 +213,28 @@ async def _backfill(client, channel: str, user_id: str, bot, days: int, threshol
             logger.exception("Backfill: pipeline failed for %s/%s (user %s)", channel, message.id, user_id)
             failed += 1
             continue
-        if not (should_notify(result["match"], user_threshold) or result.get("extends_saved")):
-            continue  # (no bandit picks in a backfill: 30 days of borderline posts at once would be noise)
-        if await is_repost(result, user_id):
-            already_seen += 1
-            continue
-        if await pause.hold_if_paused(result, user_id, "backfill", channel, message.id):
-            continue  # listed when the user resumes
-        if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
-                                           "backfill", channel, message.id):
-            already_seen += 1  # notified before (earlier backfill, live post, or a repost)
-            continue
-        matches.append((message, result))
+        for unit in units_of(result):  # a list post: each listed opportunity on its own
+            if not (should_notify(unit["match"], user_threshold) or unit.get("extends_saved")):
+                continue  # (no bandit picks in a backfill: 30 days of borderline posts at once would be noise)
+            if await is_repost(unit, user_id):
+                already_seen += 1
+                continue
+            if await pause.hold_if_paused(unit, user_id, "backfill", channel, message.id):
+                continue  # listed when the user resumes
+            if not await db.claim_notification(unit["opportunity_id"], user_id, unit.get("match_result_id"),
+                                               "backfill", channel, message.id):
+                already_seen += 1  # notified before (earlier backfill, live post, or a repost)
+                continue
+            matches.append((message, unit))
 
     if posts:
         await db.mark_seen(channel, max(m.id for m in posts))
+    posts_sent: set[int] = set()
     for message, result in matches:
         try:
             await send_notification(bot, user_id, message.message, to_bot_entities(message.entities),
-                                    channel, message.id, result)
+                                    channel, message.id, {**result, "post_already_sent": message.id in posts_sent})
+            posts_sent.add(message.id)
         except Exception:  # not delivered -> un-claim, so a later rescore can send it
             logger.exception("Backfill: notification failed for %s/%s (user %s)", channel, message.id, user_id)
             await db.release_notification(result["opportunity_id"], user_id)
@@ -237,6 +247,7 @@ class ChannelMonitor:
     def __init__(self, api_id: int, api_hash: str, phone: str | None, notify: Notifier,
                  threshold: int = 60, session="monitor"):
         self.client = TelegramClient(session, api_id, api_hash)
+        pipeline.post_fetcher = self.fetch_post  # list items linking to Telegram posts get read from them
         self.phone = phone
         self.notify = notify
         self.threshold = threshold
@@ -327,6 +338,19 @@ class ChannelMonitor:
         """Scan the channel's recent posts for one user (called when they add the channel)."""
         return await backfill_channel(self.client, channel_username, user_id, bot, days, self.threshold)
 
+    async def fetch_post(self, channel_username: str, message_id: int) -> tuple[str, object] | None:
+        """(text as the pipeline stores it, publish date) of one channel post, read with the monitor's
+        account; None if unavailable. A user's forwarded copy of a post is then matched EXACTLY to the
+        stored post (same expand_links text: no Gemini call), which the Bot API copy can't guarantee."""
+        try:
+            message = await asyncio.wait_for(self.client.get_messages(channel_username, ids=message_id), FETCH_TIMEOUT)
+        except Exception as exc:  # not joined, deleted, flood wait, Telegram down...
+            logger.info("Couldn't fetch %s/%s: %s", channel_username, message_id, exc)
+            return None
+        if message is None or not getattr(message, "message", None):
+            return None
+        return expand_links(message.message, message.entities, message.reply_markup), message.date.date()
+
     async def _on_new_message(self, event) -> None:
         chat = await event.get_chat()
         username = getattr(chat, "username", None)
@@ -364,25 +388,29 @@ class ChannelMonitor:
                              exc_info=result if isinstance(result, Exception) else None)
                 continue
 
-            score = result["match"]["relevance_score"]
-            logger.info("%s/%s -> #%s score=%s (user %s)", channel, message_id, result["opportunity_id"], score, user_id)
             threshold = await learning.threshold_for(user_id, self.threshold)  # level 3: learned per user
-            if not (should_notify(result["match"], threshold) or result.get("extends_saved")):
-                if not await learning.should_explore(user_id, result["match"], threshold):
+            post_sent = False  # a list post: the post once, then one message per notified opportunity
+            for unit in units_of(result):
+                score = unit["match"]["relevance_score"]
+                logger.info("%s/%s -> #%s score=%s (user %s)", channel, message_id, unit["opportunity_id"], score, user_id)
+                if not (should_notify(unit["match"], threshold) or unit.get("extends_saved")):
+                    if not await learning.should_explore(user_id, unit["match"], threshold):
+                        continue
+                    unit = {**unit, "explore": True}  # bandit: a borderline post, sent to learn from the answer
+                if await is_repost(unit, user_id):
                     continue
-                result = {**result, "explore": True}  # bandit: a borderline post, sent to learn from the answer
-            if await is_repost(result, user_id):
-                continue
-            if await pause.hold_if_paused(result, user_id, source, channel, message_id):
-                continue  # "stop sending for now": listed when the user resumes
-            if not await db.claim_notification(result["opportunity_id"], user_id, result.get("match_result_id"),
-                                               source, channel, message_id, explore=bool(result.get("explore"))):
-                continue  # already notified (same post, a repost in another channel, or a backfill)
-            try:
-                await self.notify(user_id, text, bot_entities, channel, message_id, result)
-            except Exception:  # not delivered -> un-claim, so a later rescore/repost can send it
-                logger.exception("Notification failed for %s/%s (user %s)", channel, message_id, user_id)
-                await db.release_notification(result["opportunity_id"], user_id)
-                continue
-            sent += 1
+                if await pause.hold_if_paused(unit, user_id, source, channel, message_id):
+                    continue  # "stop sending for now": listed when the user resumes
+                if not await db.claim_notification(unit["opportunity_id"], user_id, unit.get("match_result_id"),
+                                                   source, channel, message_id, explore=bool(unit.get("explore"))):
+                    continue  # already notified (same post, a repost in another channel, or a backfill)
+                try:
+                    await self.notify(user_id, text, bot_entities, channel, message_id,
+                                      {**unit, "post_already_sent": post_sent} if post_sent else unit)
+                except Exception:  # not delivered -> un-claim, so a later rescore/repost can send it
+                    logger.exception("Notification failed for %s/%s (user %s)", channel, message_id, user_id)
+                    await db.release_notification(unit["opportunity_id"], user_id)
+                    continue
+                post_sent = True
+                sent += 1
         return sent

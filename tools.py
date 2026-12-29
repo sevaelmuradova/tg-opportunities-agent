@@ -83,7 +83,7 @@ async def search_opportunities(user_id: str, query: str = "", type: str | None =
                                                 include_closed=bool(include_closed))
     out = {"query": query, "type": type, "min_score": min_score,
            "deadlines": "including closed ones" if include_closed else "only still open (deadline not passed)",
-           "count": len(results), "opportunities": [_brief(o) for o in results]}
+           "count": len(results), "opportunities": [_with_days_left(o, date.today()) for o in results]}
     if channel:
         # Only already-processed posts are searchable. Spell out which case this is, so the reply
         # can't confuse "nothing relevant" with "nothing from this channel has been scanned yet".
@@ -116,9 +116,11 @@ def is_closed(opp: dict, today: date | None = None) -> bool:
 
 
 def _with_days_left(opp: dict, today: date) -> dict:
+    """days_left computed in code (the model miscounted: "51 days" for a date 61 days away)."""
     item = _brief(opp)
     if opp.get("deadline_parsed"):
-        item["days_left"] = (date.fromisoformat(opp["deadline_parsed"][:10]) - today).days
+        left = (date.fromisoformat(opp["deadline_parsed"][:10]) - today).days
+        item.update({"days_left": left} if left >= 0 else {"deadline_status": "closed (deadline passed)"})
     return item
 
 

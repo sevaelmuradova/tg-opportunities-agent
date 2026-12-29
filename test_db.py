@@ -13,7 +13,7 @@ from pipeline import process_post
 
 USER = "seva"
 
-# Real post from @EduGrandsUz. Deadline has no year -> deadline_parsed = next December 5.
+# Real post from @EduGrandsUz. Deadline has no year -> the year comes from extract.fix_year (publish date = today).
 POST = """1 Billion AI Film Award 2027
 
 Davlat: Xalqaro 🇦🇪
@@ -101,14 +101,20 @@ async def main() -> None:
         check("invalid action rejected", True)
 
     print("\n===== 5. get_upcoming_deadlines =====")
-    expected = next_occurrence(12, 5)
+    # year-less date, post published today: extract.fix_year picks the year (a date up to 60 days back is one
+    # that just passed, e.g. "5-dekabr" read on 29 Dec = 5 Dec this year, closed; not next year)
+    from extract import fix_year
+    expected = fix_year("5-dekabr", date(2000, 12, 5), date.today())
     days_left = (expected - date.today()).days
-    check(f"LLM parsed '5-dekabr' as {expected}", stored["deadline_parsed"] == expected.isoformat())
-    upcoming = await db.get_upcoming_deadlines(USER, days_left + 1)
-    check(f"in window of {days_left + 1} days", [o["id"] for o in upcoming] == [opp_id])
-    if days_left >= 1:
-        check(f"not in window of {days_left - 1} days",
-              await db.get_upcoming_deadlines(USER, days_left - 1) == [])
+    check(f"'5-dekabr' resolved to {expected}", stored["deadline_parsed"] == expected.isoformat())
+    if days_left >= 0:
+        upcoming = await db.get_upcoming_deadlines(USER, days_left + 1)
+        check(f"in window of {days_left + 1} days", [o["id"] for o in upcoming] == [opp_id])
+        if days_left >= 1:
+            check(f"not in window of {days_left - 1} days",
+                  await db.get_upcoming_deadlines(USER, days_left - 1) == [])
+    else:
+        check("a deadline that just passed is not upcoming", await db.get_upcoming_deadlines(USER, 365) == [])
 
     await db.record_action(opp_id, USER, "dismissed")
     check("dismissed after saving -> no longer saved", await db.get_saved_opportunities(USER) == [])

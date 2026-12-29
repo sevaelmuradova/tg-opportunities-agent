@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, create_model
 
 from gemini import generate_structured, usage as gemini_usage
 import eligibility as official_rules
-from models import Eligibility, MatchAction, MatchResult, OpportunityData, UserProfile
+from models import Eligibility, MatchAction, MatchResult, OpportunityData, UserProfile, deadline_kind
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +241,8 @@ def education_key(level: str) -> str:
 # ---------------------------------------------------------------- Stage 1
 
 
-def hard_filter(opp: OpportunityData, profile: UserProfile, today: date | None = None) -> list[str]:
+def hard_filter(opp: OpportunityData, profile: UserProfile, today: date | None = None,
+                raw_text: str | None = None) -> list[str]:
     """Deterministic checks. Returns failure reasons; an empty list means the opportunity passed."""
     today = today or date.today()
     failures: list[str] = []
@@ -249,9 +250,13 @@ def hard_filter(opp: OpportunityData, profile: UserProfile, today: date | None =
     if not opp.is_opportunity:
         failures.append(f"is_not_opportunity: post type is '{opp.type}'")
 
-    # deadline_parsed is resolved by the LLM in Layer 1; None (rolling/unknown) passes to Stage 2.
+    # deadline_parsed is resolved by the LLM in Layer 1 (year fixed in code). No date: only a post that says
+    # applications are rolling/ongoing passes; no deadline stated = a reminder/ad/follow-up (models.deadline_kind).
     if opp.deadline_parsed is not None and opp.deadline_parsed < today:
         failures.append(f"deadline_passed: expired {opp.deadline_parsed.isoformat()}")
+    elif opp.is_opportunity and deadline_kind(opp.deadline_parsed, opp.deadline_raw, opp.summary,
+                                                opp.eligibility_requirements, raw_text) == "none":
+        failures.append("no_deadline: the post states no deadline (reminder, ad or follow-up)")
 
     if country_excluded(opp, profile.location):
         failures.append(f"country_excluded: only for {', '.join(opp.eligible_countries)}")
@@ -473,7 +478,7 @@ async def match_opportunity(opp: OpportunityData, profile: UserProfile, feedback
     """Hard filters, then the LLM judges fit and eligibility separately. If it fits (>= FIT_MIN), the
     official page decides eligibility when it states the rule (eligibility.check, cached per
     opportunity_id; web_check=False skips it). The final score/action come from decide()."""
-    failures = hard_filter(opp, profile)
+    failures = hard_filter(opp, profile, raw_text=raw_text)
     if failures:
         return _rejected(opp, failures)
     score = await llm_score(opp, profile, feedback, notes)
@@ -498,7 +503,7 @@ async def match_many(opp: OpportunityData, people: list[tuple], *, raw_text: str
     results: list[MatchResult | None] = [None] * len(people)
     passing = []
     for i, (profile, _, _) in enumerate(people):
-        failures = hard_filter(opp, profile)
+        failures = hard_filter(opp, profile, raw_text=raw_text)
         if failures:
             results[i] = _rejected(opp, failures)
         else:

@@ -1,9 +1,13 @@
 """End-to-end pipeline: post text -> extract -> store opportunity -> match -> store match."""
 import logging
+import re
+from typing import Awaitable, Callable, NamedTuple
 
-from db import (earlier_versions, get_feedback_examples, get_memories, get_opportunity_by_raw_text, get_user_profile,
-                latest_action, record_action, store_match_result, store_opportunity)
-from extract import extract_opportunity
+from db import (earlier_versions, find_listed_original, get_feedback_examples, get_latest_match, get_memories,
+                get_opportunity_by_raw_text, get_post_items, get_user_profile, latest_action, link_post_items,
+                record_action, set_post_items, store_match_result, store_opportunity)
+from eligibility import links_in, useful_link
+from extract import extract_listed, extract_opportunity
 from gemini import usage as gemini_usage
 from matcher import match_many, match_opportunity
 from models import OpportunityData
@@ -12,6 +16,11 @@ from prefilter import likely_opportunity
 logger = logging.getLogger(__name__)
 
 MEMORY_NOTES = 30  # newest notes used for scoring (same as the agent)
+
+# (channel '@x', message id) -> (post text as stored, publish date) or None. Set by the monitor (its
+# Telegram account can read any public channel's post); None in tests/scripts = links aren't followed.
+PostFetcher = Callable[[str, int], Awaitable[tuple[str, object] | None]]
+post_fetcher: PostFetcher | None = None
 
 
 async def carry_over_save(opportunity_id: int, opportunity, user_id: str) -> int | None:
@@ -38,35 +47,200 @@ def skipped_post(text: str, source_channel: str | None) -> OpportunityData:
         is_opportunity=False, original_language="other", source_channel=source_channel)
 
 
-async def extract_or_reuse(text: str, source_channel: str | None, post_date=None) -> tuple[int, OpportunityData]:
-    """Layer 1 once per post: if this exact text was already extracted (another subscriber of the same
-    channel, a re-scan, the same post in another channel), reuse the stored result instead of a new
-    Gemini call. Extraction doesn't depend on the user, so every subscriber gets the same data."""
+class Unit(NamedTuple):
+    """One opportunity of a post. `known` = an opportunity stored from its OWN earlier post that a list
+    post only names again: a user who already has a match for it isn't scored again."""
+    id: int
+    data: OpportunityData
+    raw: str
+    known: bool = False
+
+
+def _as_opportunity(row: dict) -> OpportunityData:
+    return OpportunityData.model_validate({k: row[k] for k in OpportunityData.model_fields if k in row})
+
+
+async def extract_units(text: str, source_channel: str | None, post_date=None) -> list[Unit]:
+    """Layer 1 once per post -> one Unit per opportunity in the post.
+    A normal post is one unit. A post that LISTS several opportunities (is_list_post) is stored once as
+    a non-opportunity 'reminder' and each listed one becomes a unit: an opportunity the channel already
+    posted on its own (find_listed_original: same link or title) is that stored row, with its deadline;
+    a new one gets its own row (raw_text = its excerpt). Before, all but one were lost. If this exact
+    text was already extracted (another subscriber, a re-scan, the same post in another channel), the
+    stored result is reused: no Gemini call. Extraction doesn't depend on the user."""
     if (row := await get_opportunity_by_raw_text(text)) is not None:
         logger.debug("Reusing extraction of #%s", row["id"])
-        return row["id"], OpportunityData.model_validate({k: row[k] for k in OpportunityData.model_fields if k in row})
+        return await stored_units(row)
     if not likely_opportunity(text):  # obvious chatter: no Gemini call (prefilter.py)
         logger.info("Pre-filter: skipped a post from %s (no opportunity words or links)", source_channel)
         opportunity = skipped_post(text, source_channel)
-        return await store_opportunity(opportunity, text, source_channel), opportunity
+        return [Unit(await store_opportunity(opportunity, text, source_channel), opportunity, text)]
     with gemini_usage("extract", []):  # serves every subscriber: no user in particular
         opportunity = await extract_opportunity(text, post_date)  # post_date: year-less dates resolve from it
     opportunity = opportunity.model_copy(update={"source_channel": source_channel})
-    return await store_opportunity(opportunity, text, source_channel), opportunity
+    if is_list_post(text, opportunity) and (units := await _split_list_post(text, source_channel, post_date, opportunity)):
+        return units
+    return [Unit(await store_opportunity(opportunity, text, source_channel), opportunity, text)]
+
+
+async def stored_units(row: dict) -> list[Unit]:
+    """The units of an already stored post: its items if it's a list post, else itself. Items still
+    without a deadline whose link is a Telegram post are completed from that post (follow_links)."""
+    if items := await get_post_items(row["id"]):
+        units = [Unit(item["id"], _as_opportunity(item), item["raw_text"], item["id"] < row["id"]) for item in items]
+        return await follow_links(row["id"], units)
+    return [Unit(row["id"], _as_opportunity(row), row["raw_text"])]
+
+
+TELEGRAM_POST = re.compile(r"https?://t\.me/(?:s/)?(\w+)/(\d+)/?", re.I)
+
+
+async def _linked_post(unit: Unit) -> Unit | None:
+    """A list item with no deadline that links to a Telegram post (EduGrands links each name to the
+    program's own post): read that post like any other (stored once, reused by everyone) and use it if
+    it is one opportunity. None if there's no fetcher, no such link, or it isn't one opportunity."""
+    if post_fetcher is None or unit.data.deadline_parsed:
+        return None
+    link = TELEGRAM_POST.fullmatch((unit.data.apply_url or "").strip())
+    if link is None:
+        return None
+    channel, message_id = f"@{link[1]}", int(link[2])
+    try:
+        fetched = await post_fetcher(channel, message_id)
+    except Exception as exc:
+        logger.info("Couldn't follow %s/%s: %s", channel, message_id, exc)
+        return None
+    if not fetched:
+        return None
+    text, post_date = fetched
+    if (row := await get_opportunity_by_raw_text(text)) is not None:
+        units = [Unit(row["id"], _as_opportunity(row), text)] if not await get_post_items(row["id"]) else []
+    else:
+        units = await extract_units(text, channel, post_date)
+    if len(units) != 1 or not units[0].data.is_opportunity:
+        return None
+    return units[0]._replace(known=True)
+
+
+async def follow_links(post_id: int, units: list[Unit]) -> list[Unit]:
+    """Replace dateless items by their own linked posts (_linked_post); the list post is relinked."""
+    resolved = [await _linked_post(u) or u for u in units]
+    if [u.id for u in resolved] != [u.id for u in units]:
+        await set_post_items(post_id, list(dict.fromkeys(u.id for u in resolved)))
+        logger.info("List post #%s: %d item(s) completed from their own posts", post_id,
+                    sum(a.id != b.id for a, b in zip(resolved, units)))
+    seen, out = set(), []
+    for u in resolved:
+        if u.id not in seen:
+            seen.add(u.id)
+            out.append(u)
+    return out
+
+
+TELEGRAM_POST_LINK = re.compile(r"https?://t\.me/(?:s/)?\w+/\d+", re.I)  # a link to one post of a channel
+
+
+async def resplit_stored(row: dict, text: str, source_channel: str | None, post_date=None) -> list[Unit] | None:
+    """A list post stored as one digest BEFORE list posts were split (no items, not an opportunity) and
+    asked about now (forwarded): split it (1 Gemini call). None if it isn't one or splitting fails."""
+    if row["is_opportunity"] or row.get("type") != "reminder" or await get_post_items(row["id"]):
+        return None
+    if not is_list_post(text, _as_opportunity(row).model_copy(update={"listed_count": 2})):
+        return None
+    return await _split_list_post(text, source_channel, post_date, _as_opportunity(row))
+
+
+def is_list_post(text: str, opportunity: OpportunityData) -> bool:
+    """Worth splitting: the model counted 2+ opportunities AND the post has 2+ different links to them
+    (code, free): real pages, or Telegram posts (EduGrands' weekly list links each name to its own post).
+    A recap that only names programs has no links: no extra Gemini call for it."""
+    links = {u.lower().rstrip("/") for u in links_in(text) if useful_link(u) or TELEGRAM_POST_LINK.fullmatch(u)}
+    return opportunity.listed_count >= 2 and len(links) >= 2
+
+
+async def _split_list_post(text: str, source_channel: str | None, post_date,
+                           opportunity: OpportunityData) -> list[Unit] | None:
+    """One more Gemini call for a list post. None (= keep the single extraction) if it fails or finds < 2."""
+    try:
+        with gemini_usage("extract", []):
+            listed = await extract_listed(text, post_date)
+    except Exception as exc:
+        logger.warning("List post from %s: splitting failed (%s); kept as one", source_channel, exc)
+        return None
+    if len(listed) < 2:
+        return None
+    # The post's own row must not look like one of its items: the first extraction often describes item 1
+    # (same title/deadline/country -> the dedup index would merge item 1 into the post and lose it).
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "list post")[:80]
+    post = opportunity.model_copy(update={
+        "type": "reminder", "is_opportunity": False, "title": f"{first_line} (list of {len(listed)})",
+        "deadline_raw": None, "deadline_parsed": None, "apply_url": None,
+        "summary": "A post listing several opportunities; each is stored separately."})
+    post_id = await store_opportunity(post, text, source_channel)
+    units, seen = [], {post_id}
+    for item in listed:
+        data = OpportunityData.model_validate(
+            item.model_dump(exclude={"source_excerpt", "listed_count"}) | {"source_channel": source_channel})
+        if (original := await find_listed_original(source_channel, data.title, data.apply_url, post_id)) is not None:
+            unit = Unit(original["id"], _as_opportunity(original), original["raw_text"], True)
+        else:
+            excerpt = item.source_excerpt.strip()
+            raw = excerpt if excerpt and excerpt != text.strip() else f"{data.title}\n{data.summary}"
+            unit = Unit(await store_opportunity(data, raw, source_channel), data, raw)
+        if unit.id not in seen:  # (dedup: an item stored before keeps its id)
+            seen.add(unit.id)
+            units.append(unit)
+    await link_post_items(post_id, [u.id for u in units])
+    units = await follow_links(post_id, units)
+    logger.info("List post from %s stored as #%s with %d opportunities (%d posted before): %s", source_channel,
+                post_id, len(units), sum(u.known for u in units), ", ".join(f"#{u.id}" for u in units))
+    return units
+
+
+async def extract_or_reuse(text: str, source_channel: str | None, post_date=None) -> tuple[int, OpportunityData]:
+    """The first (usually only) opportunity of a post: (id, data). See extract_units."""
+    unit = (await extract_units(text, source_channel, post_date))[0]
+    return unit.id, unit.data
+
+
+def _combine(results: list[dict]) -> dict:
+    """One result per post as before; a list post's result is its first item's plus "items" = all of them
+    (monitor notifies each)."""
+    return results[0] if len(results) == 1 else {**results[0], "items": results}
+
+
+async def _known_result(unit: Unit, user_id: str, any_unit: bool = False) -> dict | None:
+    """A known item (or, with any_unit, any unit) the user already has a match for: that match, no new
+    scoring call."""
+    if not (unit.known or any_unit) or (match := await get_latest_match(unit.id, user_id)) is None:
+        return None
+    return {"extends_saved": None, "opportunity_id": unit.id, "match_result_id": match["id"],
+            "opportunity": unit.data.model_dump(mode="json"), "match": match, "known": True}
+
+
+async def score_units(user_id: str, profile, units: list[Unit], reuse_matches: bool = False) -> dict:
+    """Match each unit for one user and store it. Known items with a stored match are reused; with
+    reuse_matches (a post the user forwarded to ask about) every unit with a stored match is."""
+    results = []
+    for unit in units:
+        if (known := await _known_result(unit, user_id, any_unit=reuse_matches)) is not None:
+            results.append(known)
+            continue
+        feedback, notes = await _learning_inputs(user_id, unit.id)
+        with gemini_usage("score", [user_id]):
+            match = await match_opportunity(unit.data, profile, feedback, notes, raw_text=unit.raw,
+                                            opportunity_id=unit.id)
+        results.append(await _store(user_id, unit.id, unit.data, match))
+    return _combine(results)
 
 
 async def process_post(text: str, source_channel: str | None, user_id: str, post_date=None) -> dict:
     """Run one post through Layers 1-3 for one user. Requires init_db() and a stored profile for user_id.
-    Extraction happens once per post (extract_or_reuse); matching is per user."""
+    Extraction happens once per post (extract_units); matching is per user and per opportunity."""
     profile = await get_user_profile(user_id)
     if profile is None:
         raise LookupError(f"No profile stored for user '{user_id}'; call store_user_profile() first")
-
-    opportunity_id, opportunity = await extract_or_reuse(text, source_channel, post_date)
-    feedback, notes = await _learning_inputs(user_id, opportunity_id)
-    with gemini_usage("score", [user_id]):
-        match = await match_opportunity(opportunity, profile, feedback, notes, raw_text=text, opportunity_id=opportunity_id)
-    return await _store(user_id, opportunity_id, opportunity, match)
+    return await score_units(user_id, profile, await extract_units(text, source_channel, post_date))
 
 
 async def process_post_many(text: str, source_channel: str | None, user_ids: list[str],
@@ -81,18 +255,32 @@ async def process_post_many(text: str, source_channel: str | None, user_ids: lis
     ready = [u for u, p in profiles.items() if p is not None]
     if not ready:
         return out
-    opportunity_id, opportunity = await extract_or_reuse(text, source_channel, post_date)
-    people = []
+    per_user: dict[str, list[dict]] = {u: [] for u in ready}
+    for unit in await extract_units(text, source_channel, post_date):
+        to_score = []
+        for u in ready:
+            if (known := await _known_result(unit, u)) is not None:
+                per_user[u].append(known)
+            else:
+                to_score.append(u)
+        if not to_score:
+            continue
+        people = []
+        for u in to_score:
+            feedback, notes = await _learning_inputs(u, unit.id)
+            people.append((profiles[u], feedback, notes))
+        with gemini_usage("score", to_score):  # batched: each call's cost is shared by these users in /stats
+            matches = await match_many(unit.data, people, raw_text=unit.raw, opportunity_id=unit.id)
+        for u, match in zip(to_score, matches):
+            if isinstance(out.get(u), Exception):
+                continue
+            try:
+                per_user[u].append(await _store(u, unit.id, unit.data, match))
+            except Exception as exc:  # e.g. a DB hiccup for one user: the others still get theirs
+                out[u] = exc
     for u in ready:
-        feedback, notes = await _learning_inputs(u, opportunity_id)
-        people.append((profiles[u], feedback, notes))
-    with gemini_usage("score", ready):  # batched: each call's cost is shared by these users in /stats
-        matches = await match_many(opportunity, people, raw_text=text, opportunity_id=opportunity_id)
-    for u, match in zip(ready, matches):
-        try:
-            out[u] = await _store(u, opportunity_id, opportunity, match)
-        except Exception as exc:  # e.g. a DB hiccup for one user: the others still get theirs
-            out[u] = exc
+        if not isinstance(out.get(u), Exception) and per_user[u]:
+            out[u] = _combine(per_user[u])
     return out
 
 

@@ -1,3 +1,4 @@
+import re
 from datetime import date
 from typing import Literal
 
@@ -10,6 +11,24 @@ OpportunityType = Literal[
 ]
 EducationLevel = Literal["high school", "gap-year", "undergraduate", "masters", "phd", "anyone"]
 Language = Literal["en", "uz", "ru", "other"]
+
+
+# Rolling / ongoing applications, en / uz (Latin + Cyrillic) / ru. A post with no date and none of these is a
+# reminder, ad, teaser or follow-up (seen: hackathon follow-ups without the date shown as "open" for weeks).
+ROLLING = re.compile(
+    r"rolling|until (the )?(positions?|spots?|places?) (are|is) filled|year[- ]round|no deadline|"
+    r"(apply|applications?|accepted|admission|enrol\w*)\W+(\w+\W+){0,3}?(any ?time|ongoing)|ongoing (basis|admissions?|recruitment)|"
+    r"open all year|doimiy|istalgan vaqt|har doim|muddatsiz|yil davomida|доимий|исталган вақт|муддатсиз|"
+    r"в любое время|постоянн|бессрочн|круглый год|без дедлайна", re.I)
+ROLLING_DAYS = 45  # a rolling post counts as open this long after it was stored; a repost restarts it
+
+
+def deadline_kind(deadline_parsed, *texts: str | None) -> str:
+    """'date' (a deadline was found), 'rolling' (the post says applications are ongoing) or 'none' (no
+    deadline stated: treated as not open). Decided in code, not by the model."""
+    if deadline_parsed:
+        return "date"
+    return "rolling" if any(t and ROLLING.search(t) for t in texts) else "none"
 
 
 class OpportunityData(BaseModel):
@@ -44,6 +63,11 @@ class OpportunityData(BaseModel):
     )
     is_opportunity: bool = Field(description="False for news, updates, ads, or promos")
     original_language: Language = Field(description="Dominant language of the post")
+    listed_count: int = Field(
+        default=1,
+        description="How many SEPARATE opportunities the post announces or lists, each with its own name and its "
+        "own link or deadline (a digest of 5 programs = 5). 1 for a post about one opportunity, even with "
+        "several tracks, prizes, cities or dates")
     # Set from Telegram metadata (e.g. "@EduGrandsUz"), never by the LLM: hidden from Gemini's schema.
     source_channel: SkipJsonSchema[str | None] = None
 
@@ -57,6 +81,21 @@ class OpportunityData(BaseModel):
             except ValueError:
                 return None
         return value
+
+
+MAX_LISTED = 10  # items taken from one list post (each is scored per user)
+
+
+class ListedOpportunity(OpportunityData):
+    """One opportunity of a post that lists several (extract.extract_listed)."""
+    listed_count: SkipJsonSchema[int] = 1
+    source_excerpt: str = Field(
+        description="Only the lines of the post about THIS opportunity, copied verbatim (name, details, "
+        "deadline, link)")
+
+
+class ListedOpportunities(BaseModel):
+    opportunities: list[ListedOpportunity] = Field(description="Every opportunity the post lists, in order")
 
 
 # ---------- Layer 2: matching ----------

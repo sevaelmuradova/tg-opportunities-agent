@@ -2,7 +2,7 @@ import re
 from datetime import date, timedelta
 
 from gemini import generate_structured
-from models import OpportunityData
+from models import MAX_LISTED, ListedOpportunities, ListedOpportunity, OpportunityData
 
 SYSTEM_PROMPT = """You extract structured data from Telegram posts about opportunities \
 (scholarships, internships, competitions, grants, fellowships, programs, conferences, research positions).
@@ -12,7 +12,7 @@ Posts may be in English, Uzbek (Latin or Cyrillic), Russian, or a mix.
 Rules:
 - Only use information stated in the post. Never invent URLs, dates, fees, or amounts.
 - Use null for missing optional fields and [] for missing lists.
-- deadline_raw: copy the deadline text verbatim, in its original language.
+- deadline_raw: copy the deadline text verbatim, in its original language. If applications are rolling / ongoing / open all year, copy that phrase ("rolling basis", "doimiy qabul", "в любое время").
 - deadline_parsed: the same deadline as YYYY-MM-DD. Month names may be English, Uzbek \
 (yanvar, fevral, mart, aprel, may, iyun, iyul, avgust, sentabr, oktabr, noyabr, dekabr; \
 or Cyrillic) or Russian (января, февраля, марта, ...).
@@ -43,6 +43,10 @@ program) stay opportunities as before.
 - type 'reminder': a digest/list post that only recaps several earlier opportunities or their \
 upcoming deadlines (e.g. "deadlines ending this week") instead of announcing one opportunity. \
 Reminders are always is_opportunity false.
+- listed_count: count the separate opportunities the post lists, each with its own name and its own \
+link or deadline ("3 programs for undergrads: A..., B..., C..." = 3). 1 for a post about one opportunity, \
+even with several tracks, prizes, cities or dates. A list post (listed_count 2 or more) is type \
+'reminder', is_opportunity false: its items are extracted separately.
 - original_language: the dominant language; if heavily mixed, choose the one most of the text is in.
 - "[?]" marks a decorative letter drawn as a custom emoji (e.g. a university logo used as a letter). \
 Infer the missing letter from context and write the word correctly ("[?]IRA" ... "[?]ale talabalari" \
@@ -60,6 +64,33 @@ async def extract_opportunity(text: str, post_date: date | None = None) -> Oppor
     opportunity = await generate_structured(prompt, text, OpportunityData)
     opportunity.deadline_parsed = fix_year(opportunity.deadline_raw, opportunity.deadline_parsed, published)
     return opportunity
+
+
+LIST_PROMPT = """This post lists several SEPARATE opportunities. Return each one as its own item (in \
+the post's order, at most 10), applying the rules below to each item on its own:
+- source_excerpt: copy verbatim only the lines of the post about this item (its name, details, deadline, \
+link). Never write new text there.
+- Information the post states for all items (e.g. "all for international undergrads", one shared \
+deadline) applies to every item it covers.
+- Each item's deadline, apply_url, country and benefits are its OWN; never copy another item's.
+- type is the item's own type (never 'reminder'); is_opportunity true unless the item is only news.
+"""
+
+
+async def extract_listed(text: str, post_date: date | None = None) -> list[ListedOpportunity]:
+    """The opportunities of a list post (listed_count >= 2), one Gemini call. Same date rules as a
+    normal post; the year of year-less deadlines is re-checked in code."""
+    published = post_date or date.today()
+    prompt = (f"Today's date: {date.today().isoformat()}\nThe post was published on: {published.isoformat()}\n\n"
+              f"{LIST_PROMPT}\n{SYSTEM_PROMPT}")
+    result = await generate_structured(prompt, text, ListedOpportunities)
+    items = []
+    for item in result.opportunities[:MAX_LISTED]:
+        item.deadline_parsed = fix_year(item.deadline_raw, item.deadline_parsed, published)
+        if item.type == "reminder":
+            item.type = "other"
+        items.append(item)
+    return items
 
 
 YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")

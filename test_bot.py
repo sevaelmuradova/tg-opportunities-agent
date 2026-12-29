@@ -317,6 +317,7 @@ def seeded_result(opp_id: int) -> dict:
 async def seed_opportunity() -> int:
     opp = OpportunityData(
         title="Global ML Research Internship 2027", type="internship", deadline_raw="5-dekabr",
+        deadline_parsed=date.today() + timedelta(days=60),  # open: posts with no deadline aren't
         eligibility_requirements=None, eligible_countries=["worldwide"], education_level=[],
         eligible_fields=["ML"], benefits=["stipend"], funding_details=None, country="online",
         apply_url="https://example.com", application_fee="free", summary="Remote ML internship.",
@@ -523,6 +524,7 @@ async def test_phase2() -> None:
     # --- seed 3 opportunities the feedback/semantic checks share
     async def seed(title, summary, fields, score):
         opp = OpportunityData(title=title, type="program", deadline_raw=None, eligibility_requirements=None,
+                              deadline_parsed=date.today() + timedelta(days=60),
                               eligible_countries=[], education_level=[], eligible_fields=fields, benefits=[],
                               funding_details=None, country="online", apply_url=None, application_fee="$20",
                               summary=summary, is_opportunity=True, original_language="en")
@@ -796,6 +798,7 @@ async def test_eligibility() -> None:
     profile = bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year", fields_of_interest=["essays"],
                               skills=[], languages=["English"], goals="x")
     opp = OpportunityData(title="Oxford Essay Prize", type="competition", deadline_raw=None, eligibility_requirements="Ages 14-18",
+                          deadline_parsed=date.today() + timedelta(days=30),
                           eligible_countries=[], education_level=[], eligible_fields=["writing"], benefits=[],
                           funding_details=None, country="online", apply_url="https://edugrants.uz/scholarships/oxford",
                           application_fee=None, summary="x", is_opportunity=True, original_language="en")
@@ -876,7 +879,8 @@ async def test_eligibility() -> None:
     text = bot.format_score({"opportunity_id": opp_id, "match_result_id": match_id, "opportunity": opp.model_dump(mode="json"),
                              "match": first.model_dump(mode="json")})
     check("eligible notification: just ID + title (no fit score, explanation or eligibility text)",
-          text == f"#{opp_id} **Oxford Essay Prize**")
+          text.split("\n")[0] == f"#{opp_id} **Oxford Essay Prize**"
+          and not any(w in text.lower() for w in ("score", "fit", "eligib", "explanation")))
     unclear = first.model_copy(update={"eligibility": "unclear", "eligibility_quote": None, "eligibility_source": None,
                                        "education_flag": f"For high-school students. {matcher.EMAIL_HINT}"})
     text = bot.format_score({"opportunity_id": opp_id, "opportunity": opp.model_dump(mode="json"),
@@ -1441,7 +1445,8 @@ async def test_multi_step() -> None:
     for title, score, deadline in (("ML Intern A", 90, today + timedelta(days=9)), ("ML Intern B", 80, None),
                                    ("ML Intern C", 70, today + timedelta(days=30)),
                                    ("ML Intern Closed", 95, today - timedelta(days=2))):
-        opp = OpportunityData(title=title, type="internship", deadline_raw=None, deadline_parsed=deadline,
+        opp = OpportunityData(title=title, type="internship", deadline_raw=None if deadline else "rolling basis",
+                              deadline_parsed=deadline,
                               eligibility_requirements=None, eligible_countries=[], education_level=[],
                               eligible_fields=["ML"], benefits=[], funding_details=None, country="online",
                               apply_url=None, application_fee=None, summary=title, is_opportunity=True,
@@ -1451,7 +1456,7 @@ async def test_multi_step() -> None:
                                     relevance_score=score, match_explanation="x", action="worth_a_look"), uid)
 
     found = await tools.search_opportunities(uid, "", "internship")
-    check("search: closed (deadline passed) left out by default, no-deadline kept",
+    check("search: closed (deadline passed) left out by default, rolling (no date) kept",
           [o["id"] for o in found["opportunities"]] == [ids["ML Intern A"], ids["ML Intern B"], ids["ML Intern C"]])
     check("search: include_closed=true brings it back",
           ids["ML Intern Closed"] in [o["id"] for o in (await tools.search_opportunities(uid, "", "internship",
@@ -1768,6 +1773,7 @@ async def test_load() -> None:
 
     # --- batch scoring: one call per 8 people; a person missing from the answer is scored alone
     opp = OpportunityData(title="Load ML Camp", type="program", deadline_raw=None, eligibility_requirements=None,
+                          deadline_parsed=date.today() + timedelta(days=30),
                           eligible_countries=[], education_level=[], eligible_fields=["ML"], benefits=[],
                           funding_details=None, country="online", apply_url=None, application_fee=None,
                           summary="An ML camp.", is_opportunity=True, original_language="en")
@@ -2015,7 +2021,7 @@ async def test_channel_onboarding() -> None:
     update = forwarded("FwdChan")
     await bot.forwarded_post_msg(update, ctx)
     check("forwarding a public channel's post adds that channel", "@FwdChan" in await db.get_user_channels(uid)
-          and "Now monitoring @FwdChan" in update.message.last_reply())
+          and "Now monitoring @FwdChan" in update.message.reply_text.call_args_list[0].args[0])
     update = forwarded(None)
     await bot.forwarded_post_msg(update, ctx)
     check("a post from a private channel -> explained, nothing added", "private channel" in update.message.last_reply())
@@ -2167,6 +2173,29 @@ async def test_saved_hides_closed() -> None:
           "Zero to One" not in text and "1 saved with a passed deadline hidden" in text)
 
 
+async def test_friendly_replies() -> None:
+    print("\n29. Friendlier replies: persona + lowercase mirroring")
+    import agent
+    lc = agent.writes_lowercase
+    check("all-lowercase messages -> lowercase reply",
+          lc(["any hackathons for me this month?", "hi can u help me find stuff"]))
+    check("lowercase Cyrillic counts too", lc(["грантлар борми шу ойда"]))
+    check("normal capitalisation -> default", not lc(["Any hackathons this month?"]))
+    check("one capitalised recent message -> default (how they USUALLY write)",
+          not lc(["any hackathons this month?", "Hi, can you help me?"]))
+    check("short messages alone say nothing ('ok', 'save #58')", not lc(["ok"]) and not lc(["save #58"]))
+    check("short messages are neutral: 'save #2' from a lowercase writer stays lowercase",
+          lc(["save #2", "ok", "any research programs for me?", "hi can u help me find stuff"]))
+    check("only the last 2 judged messages count (older capitals forgotten)",
+          lc(["any research programs for me?", "hi can u help me find stuff", "Hello, I Was Formal Before"]))
+    check("capitals inside links/@channels don't count",
+          lc(["whats new on @EduGrandsUz see https://Example.com/AbC"]))
+
+    check("reply prompt: friendly persona, no flattery, varied closings",
+          "Persona and tone" in agent.RESPONSE_PROMPT and "Great question!" in agent.RESPONSE_PROMPT
+          and "don't wish luck" in agent.RESPONSE_PROMPT)
+
+
 async def test_quoted_post_lookup() -> None:
     print("\n30. A replied-to channel post gets its real ID from code (no guessed IDs)")
     from telegram import Chat, InlineKeyboardButton, MessageOriginChannel
@@ -2224,27 +2253,79 @@ async def test_quoted_post_lookup() -> None:
           agent_mock.await_args.args[2].startswith(f"[BOT: this quoted post is stored opportunity #{espr}"))
 
 
-async def test_friendly_replies() -> None:
-    print("\n29. Friendlier replies: persona + lowercase mirroring")
-    import agent
-    lc = agent.writes_lowercase
-    check("all-lowercase messages -> lowercase reply",
-          lc(["any hackathons for me this month?", "hi can u help me find stuff"]))
-    check("lowercase Cyrillic counts too", lc(["грантлар борми шу ойда"]))
-    check("normal capitalisation -> default", not lc(["Any hackathons this month?"]))
-    check("one capitalised recent message -> default (how they USUALLY write)",
-          not lc(["any hackathons this month?", "Hi, can you help me?"]))
-    check("short messages alone say nothing ('ok', 'save #58')", not lc(["ok"]) and not lc(["save #58"]))
-    check("short messages are neutral: 'save #2' from a lowercase writer stays lowercase",
-          lc(["save #2", "ok", "any research programs for me?", "hi can u help me find stuff"]))
-    check("only the last 2 judged messages count (older capitals forgotten)",
-          lc(["any research programs for me?", "hi can u help me find stuff", "Hello, I Was Formal Before"]))
-    check("capitals inside links/@channels don't count",
-          lc(["whats new on @EduGrandsUz see https://Example.com/AbC"]))
+async def test_no_deadline_rule() -> None:
+    print("\n31. No deadline stated = not open (reminders, ads, follow-ups); rolling = open for a while")
+    import tools
+    from models import deadline_kind
+    check("a date -> 'date'", deadline_kind(date(2027, 1, 18), "18-yanvar") == "date")
+    for phrase in ("applications on a rolling basis", "Doimiy qabul", "istalgan vaqtda ariza", "приём в любое время",
+                   "набор постоянный", "доимий қабул"):
+        check(f"rolling phrase -> 'rolling': {phrase!r}", deadline_kind(None, phrase) == "rolling")
+    check("follow-up with no date (SI hackathon #94) -> 'none'",
+          deadline_kind(None, None, "48 soatlik hackathon workshoplarida... Sovrin jamg'armasi — 48 mln so'm") == "none")
 
-    check("reply prompt: friendly persona, no flattery, varied closings",
-          "Persona and tone" in agent.RESPONSE_PROMPT and "Great question!" in agent.RESPONSE_PROMPT
-          and "don't wish luck" in agent.RESPONSE_PROMPT)
+    uid = "861861"
+    profile = bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year", fields_of_interest=["ai"],
+                              skills=[], languages=[], goals="x")
+    await db.store_user_profile(uid, profile)
+
+    def opp(title, deadline=None, raw=None):
+        return OpportunityData(title=title, type="competition", deadline_raw=raw, deadline_parsed=deadline,
+                               eligibility_requirements=None, eligible_countries=[], education_level=[],
+                               eligible_fields=["AI"], benefits=[], funding_details=None, country="Uzbekistan",
+                               apply_url="https://si-hackathon.uz/en/apply", application_fee="free",
+                               summary="AI hackathon", is_opportunity=True, original_language="uz")
+    today = date.today()
+    real = opp("Zero to One: AI Hackathon", today + timedelta(days=10), "December 14")
+    follow_up = opp("Agentic Hackathon with Higgsfield")
+    rolling = opp("AI Fellowship (rolling)", None, "rolling basis")
+    ids = {}
+    for o, text in ((real, "hackathon announcement"), (follow_up, "48 soatlik hackathon, sovrin 48 mln"),
+                    (rolling, "Applications on a rolling basis")):
+        ids[o.title] = await db.store_opportunity(o, text, "@foundershub_uz")
+        await db.store_match_result(ids[o.title], MatchResult(opportunity_title=o.title, passed_hard_filters=True,
+                                    relevance_score=80, match_explanation="x", action="worth_a_look"), uid)
+    listed = (await tools.search_opportunities(uid, "", "competition"))["opportunities"]
+    found = [o["id"] for o in listed]
+    check("search results carry days_left computed in code (the model miscounted 61 as 51)",
+          next(o for o in listed if o["id"] == ids["Zero to One: AI Hackathon"]).get("days_left") == 10)
+    check("open search: the real hackathon + the rolling one, not the dateless follow-up",
+          ids["Zero to One: AI Hackathon"] in found and ids["AI Fellowship (rolling)"] in found
+          and ids["Agentic Hackathon with Higgsfield"] not in found)
+    everything = [o["id"] for o in (await tools.search_opportunities(uid, "", "competition", include_closed=True))
+                  ["opportunities"]]
+    check("asking for older/closed ones still finds the follow-up", ids["Agentic Hackathon with Higgsfield"] in everything)
+    import aiosqlite
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        await conn.execute("UPDATE opportunities SET created_at = datetime('now', '-50 days') WHERE id = ?",
+                           (ids["AI Fellowship (rolling)"],))
+        await conn.commit()
+    found = [o["id"] for o in (await tools.search_opportunities(uid, "", "competition"))["opportunities"]]
+    check("a rolling post older than 45 days is no longer listed as open", ids["AI Fellowship (rolling)"] not in found)
+
+    fails = matcher.hard_filter(follow_up, profile)
+    check("a dateless follow-up is never notified (hard filter)", any(f.startswith("no_deadline") for f in fails))
+    check("a rolling post or a dated one passes that filter",
+          not any(f.startswith("no_deadline") for f in matcher.hard_filter(rolling, profile))
+          and not any(f.startswith("no_deadline") for f in matcher.hard_filter(real, profile)))
+    check("'rolling' only in the raw post text also counts",
+          not any(f.startswith("no_deadline") for f in matcher.hard_filter(
+              opp("Some fellowship"), profile, raw_text="We review applications on a rolling basis.")))
+    check("a non-opportunity isn't given a second, redundant reason",
+          [f for f in matcher.hard_filter(follow_up.model_copy(update={"is_opportunity": False}), profile)
+           if f.startswith("no_deadline")] == [])
+
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:  # a row from before the column existed
+        await conn.execute("UPDATE opportunities SET deadline_kind = NULL WHERE id IN (?, ?)",
+                           (ids["Agentic Hackathon with Higgsfield"], ids["AI Fellowship (rolling)"]))
+        await conn.commit()
+    await db.init_db()
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        kinds = dict(await (await conn.execute(
+            "SELECT title, deadline_kind FROM opportunities WHERE id IN (?, ?)",
+            (ids["Agentic Hackathon with Higgsfield"], ids["AI Fellowship (rolling)"]))).fetchall())
+    check("old rows are labelled at startup (no separate repair run)",
+          kinds == {"Agentic Hackathon with Higgsfield": "none", "AI Fellowship (rolling)": "rolling"})
 
 
 async def count_rows(table: str, user_id: str) -> int:
@@ -2252,6 +2333,265 @@ async def count_rows(table: str, user_id: str) -> int:
     async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
         async with conn.execute(f"SELECT COUNT(*) FROM {table} WHERE user_id = ?", (user_id,)) as cur:
             return (await cur.fetchone())[0]
+
+
+async def test_list_posts() -> None:
+    print("\n32. A post listing several opportunities: each stored, scored and notified on its own")
+    import pipeline
+    pipeline.post_fetcher = None  # (set by every ChannelMonitor created in these tests)
+    from models import ListedOpportunity
+    from telegram import InlineKeyboardButton, MessageOriginChannel
+    uid = "list_user"
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year",
+                                                     fields_of_interest=["research"], skills=[], languages=[], goals="x"))
+    await db.add_channel(uid, "@ListChan")
+    soon = date.today() + timedelta(days=15)
+
+    def data(title, cls=OpportunityData, **extra):
+        return cls(title=title, type="program", deadline_raw=soon.strftime("%b %d"), deadline_parsed=soon,
+                   eligibility_requirements=None, eligible_countries=[], education_level=["undergraduate"],
+                   eligible_fields=["research"], benefits=[], funding_details=None, country="USA",
+                   apply_url=f"https://example.org/{title.split()[0].lower()}", application_fee=None,
+                   summary=title, is_opportunity=True, original_language="en", **extra)
+
+    post = ("international undergrad opportunities w deadlines u haven't missed yet\n\n"
+            "Santa Fe Institute Complexity Program\ncost: fully funded + $7k stipend\ndeadline: jan 13\n"
+            "link: https://example.org/santa\n\nWoods Hole Summer Fellowship\ncost: stipend\ndeadline: feb 1\n"
+            "link: https://example.org/woods\n\nMicrosoft Imagine Cup\ncost: free, prizes\ndeadline: feb 20\n"
+            "link: https://example.org/microsoft")
+    titles = ["Santa Fe Institute Complexity Program", "Woods Hole Summer Fellowship", "Microsoft Imagine Cup"]
+    excerpts = post.split("\n\n")[1:]
+    first = data(titles[0], listed_count=3)  # the normal extraction picks one item (seen on the server)
+    listed = [data(t, ListedOpportunity, source_excerpt=e) for t, e in zip(titles, excerpts)]
+    extract, split = AsyncMock(return_value=first), AsyncMock(return_value=listed)
+    scores = {titles[0]: 80, titles[1]: 30, titles[2]: 85}
+
+    async def score(opp, profile, feedback=None, notes=None, raw_text=None, **kw):
+        n = scores[opp.title]
+        return MatchResult(opportunity_title=opp.title, passed_hard_filters=True, relevance_score=n,
+                           match_explanation="x", action="highly_relevant" if n >= 60 else "not_for_you",
+                           fit_score=n, eligibility="eligible")
+    match = AsyncMock(side_effect=score)
+    mon = monitor.ChannelMonitor(1, "0" * 32, None, notify=AsyncMock(), threshold=60, session=StringSession())
+    with patch("pipeline.extract_opportunity", extract), patch("pipeline.extract_listed", split), \
+            patch("pipeline.match_opportunity", match):
+        sent = await mon.handle_post("@listchan", 900, post, [], None)
+    post_row = await db.get_opportunity_by_raw_text(post)
+    items = await db.get_post_items(post_row["id"])
+    check("the post is stored once as a non-opportunity list ('reminder')",
+          post_row["is_opportunity"] is False and post_row["type"] == "reminder")
+    check("its 3 opportunities are stored as their own rows, in order", [o["title"] for o in items] == titles)
+    check("each item keeps its OWN excerpt, link and deadline as raw_text",
+          all(o["raw_text"] == e for o, e in zip(items, excerpts)) and items[1]["apply_url"].endswith("/woods"))
+    check("each item is scored on its own excerpt", sorted(c.kwargs["raw_text"] for c in match.await_args_list) == sorted(excerpts))
+    calls = mon.notify.await_args_list
+    check("2 of 3 fit -> 2 notifications (the 30 one not sent)", sent == 2 and
+          [c.args[5]["opportunity_id"] for c in calls] == [items[0]["id"], items[2]["id"]])
+    check("the post is sent with the first, not again with the second",
+          not calls[0].args[5].get("post_already_sent") and calls[1].args[5].get("post_already_sent") is True)
+
+    with patch("pipeline.extract_opportunity", extract), patch("pipeline.extract_listed", split), \
+            patch("pipeline.match_opportunity", match):
+        again = await pipeline.process_post(post, "@listchan", uid)
+    check("the same post again: no new Gemini extraction, the stored items are reused",
+          extract.await_count == 1 and split.await_count == 1 and [u["opportunity_id"] for u in again["items"]] ==
+          [o["id"] for o in items])
+    found = [o["id"] for o in (await __import__("tools").search_opportunities(uid, "", channel="@ListChan"))["opportunities"]]
+    check("a channel search finds the fitting items (not the list post itself)",
+          items[0]["id"] in found and items[2]["id"] in found and post_row["id"] not in found)
+
+    fake = SimpleNamespace(send_message=AsyncMock())
+    await bot.send_notification(fake, "1", post, [], "@ListChan", 900, {**again["items"][2], "post_already_sent": True})
+    check("send_notification with post_already_sent: only the item message, not the post again",
+          fake.send_message.await_count == 1 and f"#{items[2]['id']}" in fake.send_message.await_args.kwargs["text"])
+
+    two_links = "Exchange week\nTrack A: https://example.org/a\nTrack B: https://example.org/b"
+    with patch("pipeline.extract_opportunity", AsyncMock(return_value=data("Exchange week", listed_count=2))), \
+            patch("pipeline.extract_listed", AsyncMock(side_effect=RuntimeError("503"))):
+        units = await pipeline.extract_units(two_links, "@ListChan")
+    check("splitting fails -> kept as one opportunity (nothing lost)",
+          len(units) == 1 and units[0][1].title == "Exchange week" and units[0][1].is_opportunity)
+    recap = "Deadlines this week:\n- Raqamli Avlod qizlari\n- Horizon Academic Research Program\n- G'oyaLab"
+    no_split = AsyncMock()
+    with patch("pipeline.extract_opportunity", AsyncMock(return_value=data("Deadlines this week", listed_count=3))), \
+            patch("pipeline.extract_listed", no_split), patch("pipeline.likely_opportunity", lambda t: True):
+        units = await pipeline.extract_units(recap, "@ListChan")
+    check("a recap that only names programs (no links) -> no extra Gemini call, kept as one",
+          no_split.await_count == 0 and len(units) == 1)
+
+    def reply_to(text):
+        update = make_update("from this?")
+        update.message.reply_to_message = SimpleNamespace(
+            text=text, caption=None, from_user=SimpleNamespace(is_bot=False), reply_markup=None,
+            forward_origin=MessageOriginChannel(date=datetime.now(timezone.utc), message_id=900,
+                                                chat=Chat(id=-1002, type="channel", username="ListChan")))
+        return update.message
+    tag = await bot.quoted_post_tag(reply_to(post))
+    check("a quoted list post -> the tag names every item's ID (not one of them, not 'nothing fits')",
+          "lists several opportunities" in tag and all(f"#{o['id']}" in tag for o in items))
+    digest = ("Undergraduate Opportunities Digest for this week\nA recap of programs we posted earlier this month")
+    old_id = await db.store_opportunity(data("Undergraduate Opportunities Digest").model_copy(
+        update={"type": "reminder", "is_opportunity": False}), digest, "@ListChan")
+    tag = await bot.quoted_post_tag(reply_to(digest))
+    check("a quoted non-opportunity -> says how it was read, and forbids 'nothing fits your profile'",
+          f"#{old_id}" in tag and "NOT an opportunity" in tag and "reminder" in tag and "do NOT say nothing" in tag)
+    await db.remove_channel(uid, "@ListChan")
+
+
+async def test_digest_and_forwards() -> None:
+    print("\n33. Weekly digests reuse the programs' own posts; forwarded posts are read and explained")
+    import pipeline
+    pipeline.post_fetcher = None
+    from models import ListedOpportunity
+    from telegram import Chat, MessageOriginChannel
+    uid = str(USER_ID)
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=17, education_level="high_school",
+                                                     fields_of_interest=["research"], skills=[], languages=[], goals="x"))
+    await db.add_channel(uid, "@DigestChan")
+    soon = date.today() + timedelta(days=9)
+
+    def data(title, deadline=None, cls=OpportunityData, **extra):
+        fields = dict(title=title, type="program", deadline_raw=deadline and deadline.isoformat(), deadline_parsed=deadline,
+                      eligibility_requirements=None, eligible_countries=[], education_level=["high school"],
+                      eligible_fields=["research"], benefits=[], funding_details=None, country="USA", apply_url=None,
+                      application_fee=None, summary=title, is_opportunity=True, original_language="uz")
+        return cls(**(fields | extra))
+
+    # the programs' own earlier posts, with deadlines, already scored for this user
+    lumiere = await db.store_opportunity(data("Lumiere Research Scholar Program: Winter Cohort", soon),
+                                         "Lumiere ... muddati ...", "@DigestChan")
+    await db.store_match_result(lumiere, MatchResult(opportunity_title="Lumiere", passed_hard_filters=True,
+                                relevance_score=82, match_explanation="x", action="highly_relevant", fit_score=82,
+                                eligibility="eligible"), uid)
+    oxford = await db.store_opportunity(data("The Oxford Essay Prize 2027", soon), "Oxford essay ... muddati", "@DigestChan")
+    check("title words: 'Lumiere Research Scholars Winter' = the stored 'Lumiere Research Scholar Program: Winter "
+          "Cohort'; 'IRA Global Essay Competition' != 'Oxford Global Essay Competition'",
+          db.same_titled("Lumiere Research Scholars Winter", "Lumiere Research Scholar Program: Winter Cohort")
+          and not db.same_titled("IRA Global Essay Competition", "Oxford Global Essay Competition")
+          and not db.same_titled("Summer School", "Oxford Summer School of Economics"))
+
+    digest = ("Bu hafta muddati tugaydigan dasturlar ro'yxati:\n- Lumiere Research Scholars Winter (https://t.me/DigestChan/101)\n"
+              "- The Oxford Essay Prize (https://t.me/DigestChan/102)\n- Camp Rising Sun (https://t.me/DigestChan/103)\n@DigestChan")
+    names = ["Lumiere Research Scholars Winter", "The Oxford Essay Prize", "Camp Rising Sun"]
+    listed = [data(n, cls=ListedOpportunity, source_excerpt=f"- {n} (https://t.me/DigestChan/{101 + i})")
+              for i, n in enumerate(names)]
+    check("Telegram links to the channel's own posts count for 'is a list post' (EduGrands links each name)",
+          pipeline.is_list_post(digest, data("x", listed_count=3)))
+
+    async def score(opp, profile, feedback=None, notes=None, raw_text=None, **kw):
+        return MatchResult(opportunity_title=opp.title, passed_hard_filters=True, relevance_score=70,
+                           match_explanation="x", action="worth_a_look", fit_score=70, eligibility="eligible")
+    match = AsyncMock(side_effect=score)
+    with patch("pipeline.extract_opportunity", AsyncMock(return_value=data("Lumiere", listed_count=3))), \
+            patch("pipeline.extract_listed", AsyncMock(return_value=listed)), patch("pipeline.match_opportunity", match):
+        result = await pipeline.process_post(digest, "@DigestChan", uid)
+    ids = [r["opportunity_id"] for r in result["items"]]
+    check("digest items that the channel posted before ARE those posts (with their deadlines), a new one gets a row",
+          ids[:2] == [lumiere, oxford] and ids[2] not in (lumiere, oxford)
+          and result["items"][0]["opportunity"]["deadline_parsed"] == soon.isoformat())
+    check("...an item the user already has a match for isn't scored again (Lumiere); the others are",
+          sorted(c.args[0].title for c in match.await_args_list) == sorted(["The Oxford Essay Prize 2027", "Camp Rising Sun"])
+          and result["items"][0].get("known") is True)
+
+    # a forwarded post: no "already monitoring", the bot says what the post is (code, no AI call)
+    def forwarded(text, message_id=7, username="DigestChan"):
+        update = make_update(text)
+        update.message.forward_origin = MessageOriginChannel(
+            date=datetime.now(timezone.utc), chat=Chat(id=-1003, type="channel", username=username), message_id=message_id)
+        return update
+    ctx = make_context()
+    ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="DigestChan")
+    update = forwarded(digest)
+    with patch("pipeline.extract_opportunity", AsyncMock(side_effect=AssertionError("no extraction"))):
+        await bot.forwarded_post_msg(update, ctx)
+    replies = [c.args[0] for c in update.message.reply_text.call_args_list]
+    check("forwarding a post of a followed channel: no 'already monitoring', one summary", len(replies) == 1
+          and "already monitoring" not in replies[0])
+    camp = ids[2]
+    check("...a stored digest: only what FITS, with deadlines, no reasons (no Gemini call)",
+          "these fit you" in replies[0] and f"#{lumiere}" in replies[0] and f"#{oxford}" in replies[0]
+          and "#4 " not in replies[0].replace(f"#{lumiere} ", "").replace(f"#{oxford} ", "")
+          and "days left" in replies[0] and f"#{camp}" not in replies[0] and "not for you" not in replies[0])
+    chat = await db.get_recent_chat(uid)
+    check("...the chat memory also names the non-fitting ones, so 'why not?' can be answered",
+          chat[-1]["role"] == "assistant" and f"#{lumiere}" in chat[-1]["text"] and f"#{camp}" in chat[-1]["text"])
+
+    single_text = "Lumiere ... muddati ..."
+    fake_monitor = SimpleNamespace(fetch_post=AsyncMock(return_value=(single_text, date.today())))
+    ctx.application.bot_data["monitor"] = fake_monitor
+    update = forwarded("Lumiere (the forwarded copy, links lost)", message_id=101)
+    await bot.forwarded_post_msg(update, ctx)
+    reply = update.message.reply_text.call_args.args[0]
+    check("a single post is fetched through the monitor (exact stored text): its #ID, deadline + buttons",
+          fake_monitor.fetch_post.await_args.args == ("@DigestChan", 101) and f"#{lumiere}" in reply
+          and "days left" in reply and update.message.reply_text.call_args.kwargs["reply_markup"] is not None)
+    chatter = "Bugun ertalab yugurdim, 10 km. Zo'r!"
+    fake_monitor.fetch_post = AsyncMock(return_value=(chatter, date.today()))
+    update = forwarded(chatter, message_id=105)
+    await bot.forwarded_post_msg(update, ctx)
+    check("a post that isn't an opportunity -> says so, no 'nothing fits'",
+          "an opportunity to apply to" in update.message.reply_text.call_args.args[0])
+    del ctx.application.bot_data["monitor"]
+
+    old_digest = digest.replace("Bu hafta", "O'tgan hafta")  # stored as ONE digest before today's change
+    old_id = await db.store_opportunity(data("O'tgan hafta dasturlari").model_copy(
+        update={"type": "reminder", "is_opportunity": False}), old_digest, "@DigestChan")
+    split_old = AsyncMock(return_value=listed)
+    with patch("pipeline.extract_listed", split_old), patch("pipeline.match_opportunity", match):
+        update = forwarded(old_digest, message_id=110)
+        await bot.forwarded_post_msg(update, ctx)
+    check("forwarding an OLD digest (stored unsplit) splits it now: one call, items listed",
+          split_old.await_count == 1 and "fit you" in update.message.reply_text.call_args.args[0]
+          and len(await db.get_post_items(old_id)) == 3)
+
+    # nothing fits -> one line, no reasons
+    nothing = bot.forwarded_summary([{"opportunity_id": 9, "opportunity": {"title": "A", "is_opportunity": True},
+                                      "match": {"passed_hard_filters": True, "fit_score": 20}}] * 2)
+    check("a list where nothing fits -> 'Nothing from this post fits your profile.' only",
+          nothing[0] == "Nothing from this post fits your profile.")
+
+    # a digest item with no deadline that links to its own Telegram post: that post is read and used
+    camp_post = "⛺ Camp Rising Sun 2027\nTo'liq grant, 15-17 yosh.\nMuddati: 20-yanvar\nAriza: https://camprisingsun.org"
+    fetcher = AsyncMock(side_effect=lambda ch, mid: (camp_post, date.today()) if (ch, mid) == ("@DigestChan", 203) else None)
+    linked = [data(n, cls=ListedOpportunity, source_excerpt=f"- {n}", apply_url=f"https://t.me/DigestChan/{201 + i}")
+              for i, n in enumerate(["Lumiere Research Scholars Winter", "Writers Contest X", "Camp Rising Sun"])]
+    digest2 = digest.replace("Bu hafta", "Keyingi hafta").replace("Oxford Essay Prize", "Writers Contest X")
+    extract2 = AsyncMock(side_effect=lambda text, *a, **k: data("Camp Rising Sun 2027", soon) if "Camp Rising Sun 2027"
+                         in text else data("Keyingi", listed_count=3))
+    with patch("pipeline.post_fetcher", fetcher), patch("pipeline.extract_opportunity", extract2), \
+            patch("pipeline.extract_listed", AsyncMock(return_value=linked)), patch("pipeline.match_opportunity", match):
+        units = await pipeline.extract_units(digest2, "@DigestChan")
+        again = await pipeline.extract_units(digest2, "@DigestChan")
+    camp_row = await db.get_opportunity_by_raw_text(camp_post)
+    check("a dateless item linking to its own post is read from that post (its deadline), the list relinked",
+          camp_row and units[2].id == camp_row["id"] and units[2].data.deadline_parsed == soon
+          and [o["id"] for o in await db.get_post_items((await db.get_opportunity_by_raw_text(digest2))["id"])]
+          == [u.id for u in units])
+    check("...a found original isn't fetched; an unreadable link keeps the item; the linked post is extracted once",
+          units[0].id == lumiere and units[1].data.deadline_parsed is None
+          and [u.id for u in again] == [u.id for u in units]
+          and sum("Camp Rising Sun 2027" in c.args[0] for c in extract2.await_args_list) == 1)
+
+    # the forwarded copy (Bot API entities) is expanded exactly like the monitor's copy (Telethon entities)
+    text = "🎓 YIRA dasturi\nHavola\nRo'yxatdan o'tish"
+    link_at, link_len = len("🎓 YIRA dasturi\n".encode("utf-16-le")) // 2, 6
+    emoji_at = len("🎓 ".encode("utf-16-le")) // 2
+    bot_entities = [MessageEntity(MessageEntity.TEXT_LINK, link_at, link_len, url="https://yira.org/apply"),
+                    MessageEntity(MessageEntity.CUSTOM_EMOJI, emoji_at, 1, custom_emoji_id="5")]
+    tl_entities = [tl.MessageEntityTextUrl(link_at, link_len, "https://yira.org/apply"),
+                   tl.MessageEntityCustomEmoji(emoji_at, 1, 5)]
+    check("forwarded-copy text == the monitor's stored text (hidden link + emoji letter)",
+          bot.expand_bot_links(text, bot_entities) == monitor.expand_links(text, tl_entities)
+          == "🎓 [?]IRA dasturi\nHavola (https://yira.org/apply)\nRo'yxatdan o'tish")
+
+    # replying to the digest: the tag carries each item's verdict for this user
+    tag = await bot.quoted_post_tag(SimpleNamespace(
+        reply_to_message=SimpleNamespace(text=digest, caption=None, from_user=SimpleNamespace(is_bot=False),
+                                         reply_markup=None, forward_origin=forwarded(digest).message.forward_origin),
+        from_user=SimpleNamespace(id=USER_ID)))
+    check("quoted digest -> tag with exactly its IDs and the user's verdict for each",
+          all(f"#{i}" in tag for i in ids) and "looks like a fit" in tag and "never present other" in tag)
+    await db.remove_channel(uid, "@DigestChan")
 
 
 async def main() -> None:
@@ -2290,6 +2630,9 @@ async def main() -> None:
     await test_saved_hides_closed()
     await test_friendly_replies()
     await test_quoted_post_lookup()
+    await test_no_deadline_rule()
+    await test_list_posts()
+    await test_digest_and_forwards()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

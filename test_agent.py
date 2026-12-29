@@ -224,6 +224,44 @@ CASES = [
     ]),
 ]
 
+# Reply language AND alphabet. Uzbek Cyrillic typed without ў қ ғ ҳ looks like Russian letter by letter;
+# the words (менга, керак, буйича, нима) are what make it Uzbek. Each case = a fresh user, no history.
+UZ_CYR_LETTERS = set("ўқғҳ")
+UZ_CYR_WORDS = ("учун", "бўйича", "буйича", "муддат", "сизнинг", "сизга", " ва ", " бор", "қолди", "колди", "кун ",
+                "ҳафта", "хафта", "имконият", "дастур", "амалиёт", "мана", "тугайди", "керак", "ҳозир", "лекин", "эмас")
+RU_WORDS = ("для", "это", " по ", "осталось", "дней", "срок", "который", " вы ", "ваш", "можно", "есть", " до ",
+            "открыт", "стажировк", "если", "пока", "ещё", "нет ", "заявк")
+UZ_LAT_WORDS = ("uchun", "bo'yicha", "muddat", "sizga", "sizning", " va ", " bor", "qoldi", "kun", "hafta",
+                "imkoniyat", "dastur", "amaliyot", "mana", "tugaydi", "kerak", "hozir", "lekin", "emas")
+
+
+def reply_language(reply: str) -> str:
+    """russian / uz-cyrillic / uz-latin / other, from words and letters (links ignored)."""
+    text = " " + re.sub(r"https?://\S+", " ", _plain_apostrophes(reply.lower())) + " "
+    if len(re.findall(r"[а-яёўқғҳ]", text)) < 15:
+        return "uz-latin" if sum(w in text for w in UZ_LAT_WORDS) >= 2 else "other"
+    uzbek = sum(w in text for w in UZ_CYR_WORDS) + 2 * any(c in UZ_CYR_LETTERS for c in text)
+    return "uz-cyrillic" if uzbek > sum(w in text for w in RU_WORDS) else "russian"
+
+
+LANGUAGE_CASES = [
+    ("Какие стажировки по машинному обучению ещё открыты?", "russian"),
+    ("есть что нибудь по nlp? когда дедлайн", "russian"),
+    ("Machine learning bo'yicha qanday amaliyotlar bor?", "uz-latin"),
+    ("deadline qachon ML internshipni? apply qilmoqchiman", "uz-latin"),
+    ("Машинали ўқитиш бўйича қандай амалиётлар бор?", "uz-cyrillic"),
+    ("Менга сунъий интеллект буйича стажировкалар керак, муддати качон тугайди?", "uz-cyrillic"),  # no ў қ ғ ҳ
+    ("NLP буйича нима бор?", "uz-cyrillic"),  # short, no ў қ ғ ҳ
+]
+RU_DAYS_WRONG = re.compile(r"\d+\s+(?:день|дня|дней)\s+остал", re.IGNORECASE)  # "5 дней остался" (seen live)
+DAY_COUNT = re.compile(r"(\d+)\s*(?:-|ta\s+)?(?:days?|день|дня|дней|kun|кун)\b", re.IGNORECASE)
+REAL_DAYS_LEFT = {(o.deadline_parsed - TODAY).days for o, _ in SEED if o.deadline_parsed}
+
+
+def wrong_day_counts(reply: str) -> list[int]:
+    """Day counts in the reply that match no seeded deadline (the model once counted 51 for 61)."""
+    return [n for n in map(int, DAY_COUNT.findall(reply)) if n not in REAL_DAYS_LEFT and n not in (8, 12)]
+
 
 async def main() -> None:
     await db.init_db()
@@ -260,6 +298,25 @@ async def main() -> None:
         print("  reply:\n" + "\n".join(f"    | {line}" for line in turn.response.splitlines()))
         for description, check in checks:
             ok = bool(check(turn))
+            passed += ok
+            total += 1
+            print(f"  {'PASS' if ok else 'FAIL'}  {description}")
+
+    print("\n===== reply language: Russian / Uzbek Latin / Uzbek Cyrillic =====")
+    for i, (message, want) in enumerate(LANGUAGE_CASES):
+        user = f"lang{i}"
+        await db.store_user_profile(user, SAMPLE_PROFILE)
+        for opp_id, (_, match) in enumerate(SEED, start=1):
+            await db.store_match_result(opp_id, match, user)
+        turn = await run_agent(user, message)
+        got = reply_language(turn.response)
+        print(f"\n  {message!r}  tool: {turn.tool} {turn.args}")
+        print("\n".join(f"    | {line}" for line in turn.response.splitlines()))
+        checks = [(f"reply language: {got} (want {want})", got == want),
+                  ("day counts are the real days left", not wrong_day_counts(turn.response))]
+        if want == "russian":
+            checks.append(("Russian 'осталось N дней', not 'N дней остался'", not RU_DAYS_WRONG.search(turn.response)))
+        for description, ok in checks:
             passed += ok
             total += 1
             print(f"  {'PASS' if ok else 'FAIL'}  {description}")

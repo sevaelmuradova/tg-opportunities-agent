@@ -14,7 +14,7 @@ from datetime import date, timedelta
 import aiosqlite
 
 import config  # noqa: F401  -- importing it loads .env into os.environ
-from models import MatchResult, OpportunityData, UserProfile
+from models import ROLLING_DAYS, MatchResult, OpportunityData, UserProfile, deadline_kind
 
 DEFAULT_DB_PATH = "./opportunity_bot.db"
 JSON_COLUMNS = ("benefits", "eligible_countries", "education_level", "eligible_fields", "filter_failures")
@@ -131,6 +131,15 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 CREATE INDEX IF NOT EXISTS chat_messages_user ON chat_messages (user_id, id);
 
 -- Semantic search: one embedding per opportunity (float32 BLOB, L2-normalised), per model.
+-- A post that lists several opportunities: the post itself is stored once (a non-opportunity
+-- 'reminder'), each listed opportunity as its own row; this links them, in the post's order.
+CREATE TABLE IF NOT EXISTS post_items (
+    post_id   INTEGER NOT NULL REFERENCES opportunities(id),
+    item_id   INTEGER NOT NULL REFERENCES opportunities(id),
+    position  INTEGER NOT NULL,
+    PRIMARY KEY (post_id, item_id)
+);
+
 CREATE TABLE IF NOT EXISTS opportunity_embeddings (
     opportunity_id INTEGER REFERENCES opportunities(id),
     model          TEXT,
@@ -317,10 +326,35 @@ async def init_db() -> None:
         for name, sql_type in MATCH_RESULT_COLUMNS:
             if name not in existing:
                 await db.execute(f"ALTER TABLE match_results ADD COLUMN {name} {sql_type}")
+        async with db.execute("PRAGMA table_info(opportunities)") as cur:
+            if "deadline_kind" not in {row["name"] for row in await cur.fetchall()}:
+                await db.execute("ALTER TABLE opportunities ADD COLUMN deadline_kind TEXT")
+        await _label_deadline_kinds(db)
         async with db.execute("PRAGMA table_info(notifications)") as cur:
             if "explore" not in {row["name"] for row in await cur.fetchall()}:  # bandit: a borderline post sent to learn
                 await db.execute("ALTER TABLE notifications ADD COLUMN explore INTEGER DEFAULT 0")
         await db.commit()
+
+
+async def _label_deadline_kinds(db) -> int:
+    """Rows stored before deadline_kind existed get it (same code rule as new posts); idempotent."""
+    async with db.execute("SELECT id, deadline_parsed, deadline_raw, raw_text FROM opportunities "
+                          "WHERE deadline_kind IS NULL") as cur:
+        rows = await cur.fetchall()
+    for row in rows:
+        kind = deadline_kind(row["deadline_parsed"], row["deadline_raw"], row["raw_text"])
+        await db.execute("UPDATE opportunities SET deadline_kind = ? WHERE id = ?", (kind, row["id"]))
+    return len(rows)
+
+
+# Still open (SQL, alias o): a deadline today or later, or a rolling post stored in the last ROLLING_DAYS.
+# No deadline stated ('none') = not open: reminders, ads and follow-ups don't show as open forever.
+OPEN_SQL = ("(o.deadline_parsed >= :today OR (o.deadline_parsed IS NULL AND o.deadline_kind = 'rolling' "
+            "AND o.created_at >= :rolling_since))")
+
+
+def _open_params(today: date) -> dict:
+    return {"today": today.isoformat(), "rolling_since": (today - timedelta(days=ROLLING_DAYS)).isoformat()}
 
 
 async def store_opportunity(opp: OpportunityData, raw_text: str, source_channel: str | None) -> int:
@@ -341,8 +375,8 @@ async def store_opportunity(opp: OpportunityData, raw_text: str, source_channel:
                 title, type, deadline_raw, deadline_parsed, source_channel, country, apply_url,
                 application_fee, summary, benefits, eligible_countries, education_level,
                 eligible_fields, eligibility_requirements, funding_details, original_language,
-                is_opportunity, raw_text
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_opportunity, raw_text, deadline_kind
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT DO NOTHING
             """,
             (
@@ -354,7 +388,7 @@ async def store_opportunity(opp: OpportunityData, raw_text: str, source_channel:
                 json.dumps(opp.education_level, ensure_ascii=False),
                 json.dumps(opp.eligible_fields, ensure_ascii=False),
                 opp.eligibility_requirements, opp.funding_details, opp.original_language,
-                opp.is_opportunity, raw_text,
+                opp.is_opportunity, raw_text, deadline_kind(opp.deadline_parsed, opp.deadline_raw, raw_text),
             ),
         )
         if cur.rowcount == 1:
@@ -481,7 +515,7 @@ WHERE lm.relevance_score >= :min_score          -- NULL (failed hard filters) ne
   AND (la.action IS NULL OR la.action != 'dismissed')
   AND (:type IS NULL OR o.type = :type)
   AND (:channel IS NULL OR o.source_channel = :channel COLLATE NOCASE)
-  AND (:include_closed OR o.deadline_parsed IS NULL OR o.deadline_parsed >= :today)
+  AND (:include_closed OR {open_sql})
   AND ({keyword_clause})
 ORDER BY lm.relevance_score DESC, o.deadline_parsed
 LIMIT :limit
@@ -512,15 +546,16 @@ async def search_opportunities(
     """Opportunities matching ANY keyword (case-insensitive) in title/summary/fields/etc.,
     scored >= min_score for this user, not dismissed, best score first. Empty query = no keyword filter.
     channel (e.g. '@EduGrandsUz', case-insensitive) limits results to posts from that channel.
-    Posts whose deadline has passed are left out unless include_closed (no deadline = open)."""
+    Only still-open posts (OPEN_SQL: deadline not passed, or rolling and recent; no deadline stated = not
+    open) unless include_closed."""
     params: dict = {"user_id": user_id, "type": type, "min_score": min_score, "limit": limit,
                     "channel": normalize_channel(channel), "include_closed": int(bool(include_closed)),
-                    "today": date.today().isoformat()}
+                    **_open_params(date.today())}
     clauses = []
     for i, term in enumerate(search_terms(query)):
         params[f"t{i}"] = f"%{term}%"
         clauses.append("(" + " OR ".join(f"{col} LIKE :t{i}" for col in SEARCH_COLUMNS) + ")")
-    sql = SEARCH_SQL.format(keyword_clause=" OR ".join(clauses) or "1 = 1")
+    sql = SEARCH_SQL.format(keyword_clause=" OR ".join(clauses) or "1 = 1", open_sql=OPEN_SQL)
     async with _connect() as db:
         async with db.execute(sql, params) as cur:
             return [_row_to_dict(row) for row in await cur.fetchall()]
@@ -973,7 +1008,7 @@ async def find_opportunity_by_text(text: str, channel: str | None = None) -> dic
     lines = [n for n in (_norm_text(line) for line in text.splitlines()) if len(n) >= QUOTE_LINE_MIN][:QUOTE_LINES]
     if not lines:
         return None
-    sql = "SELECT id, title, is_opportunity, raw_text FROM opportunities WHERE raw_text IS NOT NULL "
+    sql = "SELECT id, title, type, is_opportunity, raw_text FROM opportunities WHERE raw_text IS NOT NULL "
     args: tuple = ()
     if channel:
         sql += "AND source_channel = ? COLLATE NOCASE "
@@ -986,11 +1021,85 @@ async def find_opportunity_by_text(text: str, channel: str | None = None) -> dic
     for row in rows:
         stored = _norm_text(row["raw_text"])
         hits = sum(line in stored for line in lines)
-        if hits >= need and hits > best_hits:
+        # a tie goes to the longer text: a whole list post beats the excerpt of one of its items
+        if hits >= need and (hits > best_hits or (hits == best_hits and len(row["raw_text"]) > len(best["raw_text"]))):
             best, best_hits = row, hits
     if best is None:
         return None
-    return {"id": best["id"], "title": best["title"], "is_opportunity": bool(best["is_opportunity"])}
+    return {"id": best["id"], "title": best["title"], "type": best["type"],
+            "is_opportunity": bool(best["is_opportunity"])}
+
+
+SAME_ITEM_SCAN = 400  # newest stored posts of the channel compared with a list item
+TITLE_STOPWORDS = {"the", "of", "and", "for", "in", "on", "a", "an", "to", "at", "program", "programme",
+                   "programs", "dasturi", "dastur", "uchun", "va"}
+
+
+def _norm_url(url: str | None) -> str:
+    return re.sub(r"^https?://(www\.)?", "", (url or "").strip().lower()).rstrip("/")
+
+
+def title_words(title: str) -> set[str]:
+    """Meaningful words of a title: lowercase, no years/numbers, no filler, plural 's' dropped."""
+    words = re.findall(r"[^\W\d_]+", (title or "").lower().replace("'", "").replace("’", ""))
+    return {w[:-1] if len(w) > 4 and w.endswith("s") else w for w in words if w not in TITLE_STOPWORDS}
+
+
+def same_titled(a: str, b: str) -> bool:
+    """Every meaningful word of the shorter title is in the longer one (2+ words, covering at least 60%
+    of the longer): "Lumiere Research Scholars Winter" = "Lumiere Research Scholar Program: Winter
+    Cohort", but "IRA Global Essay Competition" != "Oxford Global Essay Competition"."""
+    short, long_ = sorted((title_words(a), title_words(b)), key=len)
+    return len(short) >= 2 and short <= long_ and len(short) >= 0.6 * len(long_)
+
+
+async def find_listed_original(channel: str | None, title: str, apply_url: str | None,
+                               before_id: int) -> dict | None:
+    """A list post's item that the bot already stored from its own post in the same channel (seen:
+    EduGrands' weekly "deadlines this week" list only names programs it posted earlier, with their
+    deadlines). Match in code: the same apply_url (not a Telegram link), or the same title by
+    `same_titled`. Newest wins, one with a deadline first. None if nothing matches."""
+    if not channel:
+        return None
+    want_url = _norm_url(apply_url)
+    async with _connect() as db:
+        async with db.execute(
+            # only rows with a deadline (date or rolling): a dateless one is no better than the item itself,
+            # and items stored dateless by an earlier digest would otherwise be "found" forever
+            "SELECT * FROM opportunities WHERE source_channel = ? COLLATE NOCASE AND is_opportunity = 1 AND id < ? "
+            "AND COALESCE(deadline_kind, 'date') != 'none' "
+            f"ORDER BY id DESC LIMIT {SAME_ITEM_SCAN}", (normalize_channel(channel), before_id)) as cur:
+            rows = await cur.fetchall()
+    matches = [row for row in rows
+               if (want_url and "t.me/" not in want_url and _norm_url(row["apply_url"]) == want_url)
+               or same_titled(title, row["title"] or "")]
+    if not matches:
+        return None
+    return _row_to_dict(next((row for row in matches if row["deadline_parsed"]), matches[0]))
+
+
+async def link_post_items(post_id: int, item_ids: list[int]) -> None:
+    async with _connect() as db:
+        await db.executemany("INSERT OR IGNORE INTO post_items (post_id, item_id, position) VALUES (?, ?, ?)",
+                             [(post_id, item, i) for i, item in enumerate(item_ids) if item != post_id])
+        await db.commit()
+
+
+async def set_post_items(post_id: int, item_ids: list[int]) -> None:
+    """Replace a list post's items (an item completed from its own post takes the old item's place)."""
+    async with _connect() as db:
+        await db.execute("DELETE FROM post_items WHERE post_id = ?", (post_id,))
+        await db.executemany("INSERT OR IGNORE INTO post_items (post_id, item_id, position) VALUES (?, ?, ?)",
+                             [(post_id, item, i) for i, item in enumerate(item_ids) if item != post_id])
+        await db.commit()
+
+
+async def get_post_items(post_id: int) -> list[dict]:
+    """The opportunities a list post was split into (full rows, in the post's order); [] for a normal post."""
+    async with _connect() as db:
+        async with db.execute("SELECT o.* FROM post_items p JOIN opportunities o ON o.id = p.item_id "
+                              "WHERE p.post_id = ? ORDER BY p.position", (post_id,)) as cur:
+            return [_row_to_dict(row) for row in await cur.fetchall()]
 
 
 async def get_opportunity_by_raw_text(raw_text: str) -> dict | None:
@@ -1104,12 +1213,12 @@ async def undecided_notified(user_id: str, days: int, today: date) -> list[dict]
             """
             SELECT o.id, o.title, o.deadline_raw, o.deadline_parsed, o.apply_url, n.created_at AS notified_at
             FROM notifications n JOIN opportunities o ON o.id = n.opportunity_id
-            WHERE n.user_id = ? AND n.created_at >= datetime('now', ?)
+            WHERE n.user_id = :user_id AND n.created_at >= datetime('now', :since)
               AND NOT EXISTS (SELECT 1 FROM user_actions a WHERE a.opportunity_id = o.id AND a.user_id = n.user_id)
-              AND (o.deadline_parsed IS NULL OR o.deadline_parsed >= ?)
+              AND """ + OPEN_SQL + """
             ORDER BY o.deadline_parsed IS NULL, o.deadline_parsed, n.created_at DESC
             """,
-            (user_id, f"-{int(days)} days", today.isoformat()),
+            {"user_id": user_id, "since": f"-{int(days)} days", **_open_params(today)},
         ) as cur:
             return [_row_to_dict(row) for row in await cur.fetchall()]
 

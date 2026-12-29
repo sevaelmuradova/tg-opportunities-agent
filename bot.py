@@ -496,15 +496,162 @@ async def add_channel_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def forwarded_post_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """User forwarded a post from a channel: add that channel (easier than knowing its @username)."""
+    """User forwarded a post from a channel: add that channel if it's new (easier than knowing its
+    @username), and say what the post is and whether it fits them (read_forwarded_post). Before, an
+    already followed channel only got "You're already monitoring @X" and the post itself was never read,
+    so "what about this?" had nothing to go on."""
     if not _allowed(update, context):
         return
-    _, username = forwarded_from_channel(update.message)
+    message, user_id = update.message, _uid(update)
+    _, username = forwarded_from_channel(message)
     if not username:
-        await update.message.reply_text(PRIVATE_CHANNEL)
+        await message.reply_text(PRIVATE_CHANNEL)
         return
-    _, reply = await _add_channel(context, _uid(update), username)
-    await update.message.reply_text(reply)
+    status, reply = await _add_channel(context, user_id, username)
+    if status != "already":  # added, or refused (cap, not a channel...): say so as before
+        await message.reply_text(reply)
+    if await db.get_user_profile(user_id) is None:
+        return
+    try:
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+        summary, keyboard, note = await read_forwarded_post(context, user_id, message, f"@{username}")
+    except Exception:  # Gemini down, ...: the channel part above still worked
+        logger.exception("Reading a forwarded post from @%s failed (user %s)", username, user_id)
+        if status == "already":
+            await message.reply_text(f"You're already monitoring @{username}. I couldn't read this post "
+                                     "right now; ask me about it again in a minute.")
+        return
+    if summary:
+        await message.reply_text(to_html(summary), parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        # in the chat memory, so a following "what about this?" (no Telegram Reply) means these #IDs
+        await db.add_chat_message(user_id, "user", f"[forwarded a post from @{username}]")
+        await db.add_chat_message(user_id, "assistant", summary + note, "forwarded_post")
+
+
+def expand_bot_links(text: str, entities, reply_markup=None) -> str:
+    """monitor.expand_links for a Bot API message (a forwarded copy): hidden links -> "label (url)",
+    a custom emoji glued to letters -> "[?]", URL buttons -> "text: url" lines. Same output, so the copy
+    usually equals the stored text. Offsets are UTF-16 code units (2 bytes each)."""
+    raw = text.encode("utf-16-le")
+    edits = []
+    for e in entities or []:
+        start, end = e.offset * 2, (e.offset + e.length) * 2
+        if e.type == MessageEntity.TEXT_LINK and e.url:
+            if e.url.rstrip("/") not in raw[start:end].decode("utf-16-le", errors="ignore").strip():
+                edits.append((end, end, f" ({e.url})".encode("utf-16-le")))
+        elif e.type == MessageEntity.CUSTOM_EMOJI:
+            before = raw[start - 2:start].decode("utf-16-le", errors="ignore") if start else ""
+            after = raw[end:end + 2].decode("utf-16-le", errors="ignore")
+            if before.isalpha() or after.isalpha():
+                edits.append((start, end, "[?]".encode("utf-16-le")))
+    for start, end, replacement in sorted(edits, key=lambda x: (x[0], x[1]), reverse=True):
+        raw = raw[:start] + replacement + raw[end:]
+    expanded = raw.decode("utf-16-le")
+    buttons = [f"{b.text}: {b.url}" for row in (getattr(reply_markup, "inline_keyboard", None) or [])
+               for b in row if getattr(b, "url", None)]
+    return expanded + ("\n\n" + "\n".join(buttons) if buttons else "")
+
+
+async def read_forwarded_post(context, user_id: str, message, channel: str) -> tuple[str | None, object, str]:
+    """(summary, keyboard) for a post the user forwarded. The text comes from the channel itself via the
+    monitor's account when possible (exactly what the pipeline stored), else from the forwarded copy.
+    A stored post (exact text, or the quoted-post lookup) costs no Gemini call, and a stored match for
+    the user is reused; only a post the bot never read is extracted (1-2 calls) and scored."""
+    import pipeline  # (lazy: keeps bot.py's imports light for tests that stub the pipeline)
+    origin = message.forward_origin
+    text, post_date = None, origin.date.date() if getattr(origin, "date", None) else None
+    monitor = context.application.bot_data.get("monitor")
+    if monitor is not None and getattr(origin, "message_id", None):
+        if fetched := await monitor.fetch_post(channel, origin.message_id):
+            text, post_date = fetched
+    if not text:
+        body = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+        entities = getattr(message, "entities", None) or getattr(message, "caption_entities", None)
+        text = expand_bot_links(body, entities, getattr(message, "reply_markup", None))
+    if not text.strip():
+        return "This post has no text I can read (only media), so I can't tell what it offers.", None, ""
+    row = await db.get_opportunity_by_raw_text(text)
+    if row is None and (found := await db.find_opportunity_by_text(text, channel)) is not None:
+        row = await db.get_opportunity_by_id(found["id"])
+    if row is None:
+        units = await pipeline.extract_units(text, channel, post_date)
+    else:  # an old digest stored before list posts were split: split it now that someone asks
+        units = (await pipeline.resplit_stored(row, row["raw_text"], channel, post_date)
+                 or await pipeline.stored_units(row))
+    profile = await db.get_user_profile(user_id)
+    result = await pipeline.score_units(user_id, profile, units, reuse_matches=True)
+    return forwarded_summary(result.get("items") or [result])
+
+
+FAILURE_WORDS = (("deadline_passed", "the deadline has passed"), ("no_deadline", "the post states no deadline"),
+                 ("country", "not open to your country"), ("fee", "the fee is above your limit"),
+                 ("enrollment", "it needs current university enrollment"))
+
+
+def _verdict(match: dict, opp: dict) -> str:
+    """One plain line on how a stored match came out for the user, from the stored fields (no AI). The
+    deadline is checked first, today, in code: a match stored while the post was open doesn't keep a
+    closed or undated one "fitting"."""
+    from models import deadline_kind
+    if opp.get("is_opportunity", True):
+        if opp.get("deadline_parsed") and str(opp["deadline_parsed"])[:10] < date.today().isoformat():
+            return "✗ the deadline has passed"
+        if deadline_kind(opp.get("deadline_parsed"), opp.get("deadline_raw"), opp.get("summary")) == "none":
+            return "✗ the post states no deadline"
+    failures = match.get("filter_failures") or []
+    if not match.get("passed_hard_filters", True) and failures:
+        reason = next((words for key, words in FAILURE_WORDS if failures[0].startswith(key)), None)
+        return f"✗ {reason}" if reason else "✗ doesn't fit your profile"
+    if match.get("eligibility") == "not_eligible":
+        reason = match.get("eligibility_reason") or "you don't meet the requirements"
+        return f"✗ not for you: {reason}"
+    fit = match.get("fit_score") if match.get("fit_score") is not None else match.get("relevance_score")
+    if fit is not None and fit < 50:
+        return "✗ not really your field"
+    if match.get("eligibility") == "unclear" or match.get("education_flag"):
+        return f"⚠️ fits you, eligibility unclear: {match.get('eligibility_reason') or match.get('education_flag')}"
+    return "✓ looks like a fit for you"
+
+
+def _deadline_words(opp: dict) -> str:
+    if not opp.get("deadline_parsed"):
+        return "no deadline stated"
+    deadline = date.fromisoformat(str(opp["deadline_parsed"])[:10])
+    left = (deadline - date.today()).days
+    when = f"{deadline.day} {deadline.strftime('%b')}"
+    return f"closed {when}" if left < 0 else f"closes {when} ({left} day{'s' if left != 1 else ''} left)"
+
+
+def _fits(match: dict, opp: dict) -> bool:
+    return _verdict(match, opp).startswith(("✓", "⚠️"))
+
+
+def forwarded_summary(results: list[dict]) -> tuple[str, object, str]:
+    """(reply, keyboard, note for the chat memory) for a forwarded post, in code. Only what FITS is
+    shown, without reasons (owner's choice: reasons only when the user asks why). The memory note
+    also names the posts that don't fit, so "why not #4?" can be answered from the stored match."""
+    if len(results) == 1:
+        r = results[0]
+        opp, match, oid = r["opportunity"], r["match"], r["opportunity_id"]
+        if not opp.get("is_opportunity"):
+            return "This post isn't an opportunity to apply to, so I don't track it.", None, ""
+        if not _fits(match, opp):
+            text = f"#{oid} {opp['title']} doesn't fit your profile."
+            return text, None, ""
+        check = "\nFits you, but check the eligibility rules first." if _verdict(match, opp).startswith("⚠️") else ""
+        return f"#{oid} **{opp['title']}**\n{_deadline_words(opp)}{check}", action_keyboard(oid), ""
+    fitting = [r for r in results if _fits(r["match"], r["opportunity"])]
+    others = [r for r in results if r not in fitting]
+    note = ("\n(Also in this post, not a fit, not shown: "
+            + ", ".join(f"#{r['opportunity_id']} {r['opportunity']['title']}" for r in others) + ")") if others else ""
+    if not fitting:
+        return "Nothing from this post fits your profile.", None, note
+    lines = [f"From this post, {'this fits' if len(fitting) == 1 else 'these fit'} you:"]
+    for r in fitting:
+        unclear = " · check eligibility first" if _verdict(r["match"], r["opportunity"]).startswith("⚠️") else ""
+        lines += ["", f"#{r['opportunity_id']} **{r['opportunity']['title']}**",
+                  f"{_deadline_words(r['opportunity'])}{unclear}"]
+    return "\n".join(lines), None, note
 
 
 async def _run_backfill(monitor, channel: str, user_id: str, bot) -> None:
@@ -824,8 +971,22 @@ async def quoted_post_tag(message) -> str:
     if found is None:
         return ("[BOT: this quoted post is NOT in the bot's database, so it has no ID; never name or guess one. "
                 "Answer from the quoted text; it can't be saved or tracked.] ")
+    if items := await db.get_post_items(found["id"]):  # a list post, split into its opportunities
+        user_id = str(message.from_user.id) if getattr(message, "from_user", None) else None
+        listed = []
+        for o in items:
+            match = await db.get_latest_match(o["id"], user_id) if user_id else None
+            verdict = _verdict(match, o) if match else "not checked for the user yet"
+            listed.append(f"#{o['id']} \"{o['title']}\" ({_deadline_words(o)}; {verdict})")
+        return (f"[BOT: this quoted post lists several opportunities, stored separately: {'; '.join(listed)}. "
+                "Answer about exactly these IDs (the one the user means, or each), using these verdicts; "
+                "never present other opportunities as if they were in this list.] ")
     if not found["is_opportunity"]:
-        return f"[BOT: this quoted post is stored as #{found['id']} but it is NOT an opportunity.] "
+        # Seen: "nothing from that post fits your profile" for a digest the bot had never matched at all.
+        return (f"[BOT: this quoted post is stored as #{found['id']} but the bot read it as NOT an opportunity "
+                f"(kind: {found.get('type') or 'other'}; \"{found['title']}\"), so it was never matched to the "
+                "user's profile. Say that plainly (e.g. that you read it as a digest/announcement, not something "
+                "to apply to); do NOT say nothing in it fits their profile.] ")
     return f"[BOT: this quoted post is stored opportunity #{found['id']} \"{found['title']}\"; use this ID.] "
 
 
@@ -921,15 +1082,18 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def send_notification(bot, user_id: str, post_text: str, post_entities: list[MessageEntity],
                             channel_username: str, message_id: int, result: dict) -> None:
-    """1) the original post, formatting intact, + 'View in channel'; 2) score/explanation + actions."""
+    """1) the original post, formatting intact, + 'View in channel'; 2) score/explanation + actions.
+    A list post with several notified opportunities: the post only once (result["post_already_sent"]
+    on the later ones), then one message per opportunity."""
     chat_id = int(user_id)
     link = f"https://t.me/{channel_username.lstrip('@')}/{message_id}"
     view = InlineKeyboardMarkup([[InlineKeyboardButton("View in channel", url=link)]])
-    try:
-        await bot.send_message(chat_id=chat_id, text=post_text, entities=post_entities or None, reply_markup=view)
-    except BadRequest:  # an entity Telegram won't accept from a bot: send the text without formatting
-        logger.warning("Resending post %s without entities", link)
-        await bot.send_message(chat_id=chat_id, text=post_text, reply_markup=view)
+    if not result.get("post_already_sent"):
+        try:
+            await bot.send_message(chat_id=chat_id, text=post_text, entities=post_entities or None, reply_markup=view)
+        except BadRequest:  # an entity Telegram won't accept from a bot: send the text without formatting
+            logger.warning("Resending post %s without entities", link)
+            await bot.send_message(chat_id=chat_id, text=post_text, reply_markup=view)
     await bot.send_message(
         chat_id=chat_id, text=to_html(format_score(result)), parse_mode=ParseMode.HTML,
         reply_markup=action_keyboard(result["opportunity_id"]),
