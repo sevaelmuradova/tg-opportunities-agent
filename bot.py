@@ -1002,6 +1002,15 @@ async def quoted_post_tag(message) -> str:
     return f"[BOT: this quoted post is stored opportunity #{found['id']} \"{found['title']}\"; use this ID.] "
 
 
+# Debouncer: people often split one request over several quick messages ("any internships" / "in
+# germany" / "paid ones"). Each message restarts a timer; when the user has been quiet this long, the
+# collected messages go to the agent as ONE message (one answer, fewer Gemini calls). 0 = off (tests).
+DEBOUNCE_SECONDS = float(os.environ.get("CHAT_DEBOUNCE", "5"))
+_pending: dict[str, list] = {}       # user -> messages waiting for the quiet period
+_generation: dict[str, int] = {}     # user -> number of the newest message (older timers give up)
+_answer_locks: dict[str, asyncio.Lock] = {}  # one agent answer at a time per user
+
+
 async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update, context):
         return
@@ -1011,19 +1020,54 @@ async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if context.user_data.pop("awaiting_feedback", False):  # the text after a bare /feedback
         await _ask_feedback_mode(message, context, message.text)
         return
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+    user_id, chat_id = _uid(update), update.effective_chat.id
+    if DEBOUNCE_SECONDS <= 0:
+        await _answer(context, user_id, chat_id, [message])
+        return
+    # Collect and return at once: PerUserProcessor handles one user's updates in order, so waiting here
+    # would hold back the very message we want to merge.
+    first = not _pending.get(user_id)
+    _pending.setdefault(user_id, []).append(message)
+    _generation[user_id] = generation = _generation.get(user_id, 0) + 1
+    if first:
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    context.application.create_task(_answer_when_quiet(context, user_id, chat_id, generation))
+
+
+async def _answer_when_quiet(context, user_id: str, chat_id: int, generation: int) -> None:
+    await asyncio.sleep(DEBOUNCE_SECONDS)
+    if _generation.get(user_id) != generation:  # a newer message came: its own timer answers
+        return
+    messages = _pending.pop(user_id, [])
+    if not messages:
+        return
+    try:
+        async with _answer_locks.setdefault(user_id, asyncio.Lock()):
+            await _answer(context, user_id, chat_id, messages)
+    except Exception:  # (a background task: nobody else would log it)
+        logger.exception("Answering %d message(s) failed (user %s)", len(messages), user_id)
+
+
+async def _answer(context, user_id: str, chat_id: int, messages: list) -> None:
+    """One agent answer for one or more consecutive messages (joined by newlines), sent as a reply to
+    the last. A Telegram Reply in any of them gives the quoted context (the newest one wins)."""
+    last = messages[-1]
+    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    if len(messages) > 1:
+        logger.info("Debounce: %d messages from %s answered together", len(messages), user_id)
     ids: list[int] = []
     try:
-        replying = replied_text(message)
-        if replying:
-            replying = await quoted_post_tag(message) + replying
-        reply = await handle_message(_uid(update), message.text, replying, buttons_out=ids)
+        quoting = next((m for m in reversed(messages) if replied_text(m)), None)
+        replying = None
+        if quoting is not None:
+            replying = await quoted_post_tag(quoting) + replied_text(quoting)
+        text = "\n".join(m.text for m in messages)
+        reply = await handle_message(user_id, text, replying, buttons_out=ids)
     except Exception:
         logger.exception("Agent failed")
         reply, ids = "Sorry, something went wrong (the AI service may be busy). Please try again in a minute.", []
-    await _send(message, reply or "Sorry, I couldn't process that. Try again.",
+    await _send(last, reply or "Sorry, I couldn't process that. Try again.",
                 reply_markup=details_keyboard(ids) if reply else None)
-
 
 DETAILS_PER_ROW = 4
 

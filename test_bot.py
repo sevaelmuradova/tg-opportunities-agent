@@ -2639,7 +2639,34 @@ async def test_digest_and_forwards() -> None:
     await db.remove_channel(uid, "@DigestChan")
 
 
+async def test_debounce() -> None:
+    print("\n34. Debouncer: quick consecutive messages are answered once, together")
+    seen = []
+
+    async def fake_agent(user_id, text, replying_to=None, buttons_out=None):
+        seen.append(text)
+        return f"answer to: {text}"
+    ctx = make_context()
+    first, second, third = make_update("any internships"), make_update("in germany"), make_update("paid ones")
+    with patch("bot.DEBOUNCE_SECONDS", 0.2), patch("bot.handle_message", fake_agent):
+        for update in (first, second):
+            await bot.text_msg(update, ctx)
+            await asyncio.sleep(0.05)
+        check("nothing answered while the user is still typing (< the quiet period)", seen == [])
+        await asyncio.sleep(0.3)
+        check("2 quick messages -> ONE agent call with both, one reply (to the last message)",
+              seen == ["any internships\nin germany"] and second.message.reply_text.await_count == 1
+              and first.message.reply_text.await_count == 0)
+        await bot.text_msg(third, ctx)
+        await asyncio.sleep(0.35)
+        await asyncio.gather(*ctx.tasks)
+        check("a message after a quiet period is answered on its own",
+              seen[-1] == "paid ones" and third.message.reply_text.await_count == 1)
+        check("the merged turn is what the agent memory gets (one user message)", len(seen) == 2)
+
+
 async def main() -> None:
+    bot.DEBOUNCE_SECONDS = 0  # immediate answers; test_debounce turns it on
     await db.init_db()
     await test_start_flow()
     await test_update_profile_modes()
@@ -2678,6 +2705,7 @@ async def main() -> None:
     await test_no_deadline_rule()
     await test_list_posts()
     await test_digest_and_forwards()
+    await test_debounce()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 
