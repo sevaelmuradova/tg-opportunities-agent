@@ -247,6 +247,9 @@ def _apply_change(data: dict, field: str, value: str, mode: str) -> tuple[str | 
         if value.lower() in data[field].lower():
             return None, "already in your goals, nothing added"
         data[field] = f"{data[field].rstrip(' .;')}; {value}"
+    elif field == "location":
+        from matcher import country_name, find_country
+        data[field] = country_name(c) if (c := find_country(value)) else value.strip()
     elif field == "max_application_fee" and value.lower() in NONE_WORDS:
         data[field] = None
     else:

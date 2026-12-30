@@ -261,6 +261,12 @@ def _parse_age(text: str) -> int:
     return int(text)
 
 
+def _parse_country(text: str) -> str:
+    """The clean country name if one is named in the text, else the text as typed."""
+    from matcher import country_name, find_country
+    return country_name(c) if (c := find_country(text)) else text.strip()
+
+
 def _parse_english(text: str) -> str:
     answer = text.strip()
     return ENGLISH_CHOICES.get(answer.lower(), f"English: {answer}")
@@ -274,7 +280,7 @@ PROFILE_ANSWERS = {
     "fields_of_interest": ("Interests", _parse_interests),
     "skills": ("Skills", _split_list),
     "languages": ("Languages", _split_list),
-    "location": ("Location", str.strip),
+    "location": ("Location", _parse_country),
     "age": ("Age", _parse_age),
     "goals": ("Goals", str.strip),
 }
@@ -301,6 +307,18 @@ async def got_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     if answer.lower() in ("other", "boshqa", "другая", "другое"):
         await update.message.reply_text("Type the country you live in:", reply_markup=ReplyKeyboardRemove())
         return LOCATION  # the next message is the country
+    # The country, read in code from whatever they typed (seen: "sorry, it is uzbekistan" saved as the
+    # country, which the country filter can't read). Not found -> asked once more; the second answer is
+    # kept as typed (a place we don't know shouldn't block setup).
+    from matcher import country_name, find_country
+    if country := find_country(answer):
+        answer = country_name(country)
+    elif not context.user_data.pop("country_retry", False):
+        context.user_data["country_retry"] = True
+        await update.message.reply_text("I didn't recognise that country. Type just its name, e.g. Kazakhstan:",
+                                        reply_markup=ReplyKeyboardRemove())
+        return LOCATION
+    context.user_data.pop("country_retry", None)
     context.user_data["profile"]["location"] = answer
     _remember_answer(update, context, "location")
     await _step(update, 3, "age")

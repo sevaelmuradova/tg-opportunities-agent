@@ -112,8 +112,25 @@ async def test_start_flow() -> None:
     other = make_update("Other")
     check("'Other' -> asks to type the country, stays on the question",
           await bot.got_location(other, ctx) == bot.LOCATION and "Type the country" in other.message.last_reply())
-    country = make_update("Uzbekistan")
-    check("a country -> age", await bot.got_location(country, ctx) == bot.AGE)
+    unknown = make_update("somewhere nice")
+    check("no country in the answer -> asked once more", await bot.got_location(unknown, ctx) == bot.LOCATION
+          and "didn't recognise" in unknown.message.last_reply())
+    country = make_update("sorry, it is uzbekistan")
+    check("a country inside a sentence -> its clean name is saved, then age",
+          await bot.got_location(country, ctx) == bot.AGE and ctx.user_data["profile"]["location"] == "Uzbekistan")
+    import matcher as _m
+    check("country finder: cities, Uzbek/Russian spellings, 'south korea' before 'korea'",
+          _m.find_country("Toshkent") == "uzbekistan" and _m.find_country("Узбекистан") == "uzbekistan"
+          and _m.find_country("i live in south korea") == "south korea" and _m.find_country("asdf") is None)
+    check("...typos: 'uzbeksitan', 'uzbekisan', 'kazakstan', 'tashkant' found; 'chill', 'sorry', 'other' are not countries",
+          all(_m.find_country(t) == c for t, c in [("sorry, it is uzbeksitan", "uzbekistan"), ("uzbekisan", "uzbekistan"),
+                                                   ("kazakstan", "kazakhstan"), ("tashkant", "uzbekistan")])
+          and all(_m.find_country(t) is None for t in ("chill", "sorry", "other", "i live there")))
+    ctx3 = make_context()
+    ctx3.user_data["profile"] = {}
+    await bot.got_location(make_update("Atlantis"), ctx3)
+    check("...a second unknown answer is kept as typed (setup never gets stuck)",
+          await bot.got_location(make_update("Atlantis"), ctx3) == bot.AGE and ctx3.user_data["profile"]["location"] == "Atlantis")
     check("invalid age is asked again", await bot.got_age(make_update("nineteen"), ctx) == bot.AGE)
     check("age -> fields", await bot.got_age(make_update("19"), ctx) == bot.INTERESTS)
     fields = make_update("ML, NLP, entrepreneurship")

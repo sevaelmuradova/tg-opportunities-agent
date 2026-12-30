@@ -8,6 +8,7 @@ confidence (e.g. no deadline_parsed, an unknown currency, an unfamiliar region),
 the opportunity passes and Stage 2 judges it.
 """
 import asyncio
+import difflib
 import logging
 import re
 from datetime import date
@@ -141,7 +142,7 @@ _COUNTRY_ALIASES = {
     "holland": "netherlands", "the netherlands": "netherlands", "côte d'ivoire": "ivory coast",
     "cote d'ivoire": "ivory coast", "democratic republic of the congo": "dr congo", "drc": "dr congo",
     # Uzbek / Russian spellings (users type their location in /start in any language)
-    "o'zbekiston": "uzbekistan", "ozbekiston": "uzbekistan", "uzbekiston": "uzbekistan", "узбекистан": "uzbekistan",
+    "o'zbekiston": "uzbekistan", "ozbekiston": "uzbekistan", "uzb": "uzbekistan", "uzbekiston": "uzbekistan", "узбекистан": "uzbekistan",
     "ўзбекистон": "uzbekistan", "qozog'iston": "kazakhstan", "казахстан": "kazakhstan", "қазақстан": "kazakhstan",
     "qirg'iziston": "kyrgyzstan", "кыргызстан": "kyrgyzstan", "киргизия": "kyrgyzstan", "tojikiston": "tajikistan",
     "таджикистан": "tajikistan", "turkmaniston": "turkmenistan", "туркменистан": "turkmenistan",
@@ -171,6 +172,48 @@ def user_country(location: str) -> str | None:
         if country := _canon_country(part.strip()):
             return country
     return None
+
+
+# Big cities people type instead of the country (/start: "Tashkent").
+_CITY_COUNTRY = {
+    "tashkent": "uzbekistan", "toshkent": "uzbekistan", "ташкент": "uzbekistan", "тошкент": "uzbekistan",
+    "samarkand": "uzbekistan", "samarqand": "uzbekistan", "самарканд": "uzbekistan", "bukhara": "uzbekistan",
+    "buxoro": "uzbekistan", "бухара": "uzbekistan", "namangan": "uzbekistan", "andijan": "uzbekistan",
+    "andijon": "uzbekistan", "fergana": "uzbekistan", "farg'ona": "uzbekistan", "nukus": "uzbekistan",
+    "almaty": "kazakhstan", "astana": "kazakhstan", "bishkek": "kyrgyzstan", "dushanbe": "tajikistan",
+    "moscow": "russia", "москва": "russia", "seoul": "south korea", "istanbul": "turkey", "dubai": "united arab emirates",
+}
+
+
+def find_country(text: str) -> str | None:
+    """The country named anywhere in a free answer ("sorry, it is uzbekistan", "i live in korea",
+    "Toshkent"), canonical lowercase, or None. Longest names first ("south korea" before "korea")."""
+    words = re.findall(r"[^\W\d_][\w'’`‘]*", _normalize(text).replace("’", "'").replace("‘", "'").replace("`", "'"))
+    for size in (4, 3, 2, 1):
+        for i in range(len(words) - size + 1):
+            phrase = " ".join(words[i:i + size])
+            if country := _canon_country(phrase) or _CITY_COUNTRY.get(phrase):
+                return country
+    if country := user_country(text):
+        return country
+    # Typos ("uzbeksitan", "uzbekisan", "kazakstan", "tashkant"): closest known name, strict for short
+    # words so ordinary words don't turn into countries ("chill" -> Chile, "sorry" -> Syria).
+    for word in sorted(words, key=len, reverse=True):
+        if len(word) < 5:
+            break
+        cutoff = 0.8 if len(word) >= 6 else 0.85
+        for close in difflib.get_close_matches(word, _KNOWN_PLACES, n=3, cutoff=cutoff):
+            if close[0] == word[0]:
+                return _canon_country(close) or _CITY_COUNTRY.get(close)
+    return None
+
+
+_KNOWN_PLACES = sorted(set(_COUNTRIES) | set(_COUNTRY_ALIASES) | set(_CITY_COUNTRY))
+
+
+def country_name(country: str) -> str:
+    """'south korea' -> 'South Korea' (how the profile stores it)."""
+    return " ".join(w if w in ("and", "of", "the") else w[:1].upper() + w[1:] for w in country.split())
 
 
 def _entry_includes(entry: str, country: str) -> bool | None:
