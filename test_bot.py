@@ -2761,6 +2761,79 @@ async def test_old_list_post_resplit() -> None:
     await db.remove_channel(uid, "@RueArchive")
 
 
+async def test_dashboard() -> None:
+    print("\n36. Private stats dashboard (localhost only) and the daily stats line")
+    import analytics
+    import dashboard
+    from telegram.error import NetworkError
+    check("outcome per notification: applied wins; else the latest save/dismiss; else Details; else nothing",
+          analytics._outcome(["saved", "applied", "dismissed"], False) == "applied"
+          and analytics._outcome(["saved", "dismissed"], True) == "dismissed"
+          and analytics._outcome([], True) == "opened" and analytics._outcome([], False) == "no reaction")
+    data = await analytics.dashboard_data(30)
+    k = data["kpi"]
+    check("dashboard data: KPIs add up (every notification has exactly one outcome)",
+          k["notified"] > 0 and sum(k[o] for o in analytics.OUTCOMES) == k["notified"]
+          and sum(g["notified"] for g in data["by_channel"]) == k["notified"])
+    steps = [f["users"] for f in data["funnel"]]
+    check("...the funnel never grows from one step to the next", all(a >= b for a, b in zip(steps, steps[1:7])))
+    check("...one row per day, users numbered with no ids or names",
+          len(data["daily"]) == 30 and data["users"] and data["users"][0]["n"] == 1
+          and not any("user_id" in u for u in data["users"]) and str(USER_ID) not in json.dumps(data["users"]))
+
+    async def get(path, host="localhost:8080", method="GET"):
+        return await dashboard.handle_request(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+    page, api, evil = await get("/"), await get("/api/data?days=7"), await get("/api/data", host="evil.example")
+    body = json.loads(api.split(b"\r\n\r\n", 1)[1])
+    check("page and JSON served on localhost; any other Host is refused (no DNS rebinding)",
+          page.startswith(b"HTTP/1.1 200") and b"Sift stats" in page and api.startswith(b"HTTP/1.1 200")
+          and body["days"] == 7 and evil.startswith(b"HTTP/1.1 403"))
+    check("...read-only: POST refused, unknown paths 404, odd days fall back to 30",
+          (await get("/", method="POST")).startswith(b"HTTP/1.1 405") and (await get("/x")).startswith(b"HTTP/1.1 404")
+          and json.loads((await get("/api/data?days=5")).split(b"\r\n\r\n", 1)[1])["days"] == 30)
+    with patch.dict(os.environ, {"DASHBOARD_PORT": "0"}):
+        check("DASHBOARD_PORT=0 -> no server", await dashboard.start() is None)
+
+    line = await analytics.daily_line(date.today())
+    check("daily line: notifications -> saved / dismissed / no reaction, 7-day save rate, AI calls",
+          line.startswith("📊") and "notif →" in line and "7-day save rate" in line and "AI:" in line)
+
+    sender = SimpleNamespace(send_message=AsyncMock())
+    morning = datetime.now().replace(hour=analytics.REPORT_HOUR, minute=5)
+    check("no stats group set -> nothing sent", not await analytics.send_daily_report(sender, morning))
+    owner = 777001
+    group = SimpleNamespace(id=-100555, type="group")
+    with patch.dict(os.environ, {"TELEGRAM_OWNER_ID": str(owner)}):
+        stranger = make_update("/statshere")
+        stranger.effective_chat = group
+        await bot.statshere_cmd(stranger, make_context())
+        check("/statshere from someone else: ignored", await db.get_setting("stats_chat") is None
+              and not stranger.message.reply_text.called)
+        private = make_update("/statshere")
+        private.effective_user, private.effective_chat = SimpleNamespace(id=owner), SimpleNamespace(id=owner, type="private")
+        await bot.statshere_cmd(private, make_context())
+        check("/statshere in the private chat -> explains to use a group, nothing stored",
+              "GROUP" in private.message.last_reply() and await db.get_setting("stats_chat") is None)
+        here = make_update("/statshere")
+        here.effective_user, here.effective_chat = SimpleNamespace(id=owner), group
+        await bot.statshere_cmd(here, make_context())
+    check("/statshere in a group (owner) -> the daily line goes there", await db.get_setting("stats_chat") == "-100555")
+    sender.send_message = AsyncMock(side_effect=NetworkError("down"))
+    check("a network failure -> not marked sent (tried again)", not await analytics.send_daily_report(sender, morning))
+    sender.send_message = AsyncMock()
+    first = await analytics.send_daily_report(sender, morning)
+    again = await analytics.send_daily_report(sender, morning + timedelta(minutes=30))
+    early = await analytics.send_daily_report(sender, morning.replace(hour=analytics.REPORT_HOUR - 1) + timedelta(days=1))
+    check("...then sent once a day, from the report hour, to that group",
+          first and not again and not early and sender.send_message.await_count == 1
+          and sender.send_message.await_args.kwargs["chat_id"] == -100555)
+    with patch.dict(os.environ, {"TELEGRAM_OWNER_ID": str(owner)}):
+        off = make_update("/statshere off")
+        off.effective_user, off.effective_chat = SimpleNamespace(id=owner), group
+        await bot.statshere_cmd(off, make_context(args=["off"]))
+    check("/statshere off -> stopped", await db.get_setting("stats_chat") is None)
+
+
 async def test_debounce() -> None:
     print("\n34. Debouncer: quick consecutive messages are answered once, together")
     seen = []
@@ -2829,6 +2902,7 @@ async def main() -> None:
     await test_digest_and_forwards()
     await test_debounce()
     await test_old_list_post_resplit()
+    await test_dashboard()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

@@ -12,7 +12,7 @@ import html
 import logging
 import os
 import re
-from datetime import date
+from datetime import date, timedelta
 
 import httpx
 from telegram import (
@@ -940,6 +940,33 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(chunk)
 
 
+async def statshere_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner only: /statshere in a private group (the owner + this bot) -> yesterday's stats line is
+    posted there every morning (analytics.send_daily_report). "/statshere off" stops it; "/statshere now"
+    posts yesterday's line at once."""
+    if update.effective_user is None or update.effective_user.id != _owner_id():
+        return
+    import analytics
+    arg = (context.args[0].lower() if getattr(context, "args", None) else "")
+    chat = update.effective_chat
+    if arg == "off":
+        await db.set_setting("stats_chat", None)
+        await update.message.reply_text("Daily stats stopped. /statshere in a group starts them again.")
+        return
+    if arg == "now":
+        await update.message.reply_text(await analytics.daily_line(date.today() - timedelta(days=1)))
+        return
+    if chat.type == "private":
+        await update.message.reply_text(
+            "Send /statshere in a private GROUP with just you and me (create a group, add me, send it there), "
+            "so the daily stats don't mix with this chat. /statshere now shows yesterday's line here.")
+        return
+    await db.set_setting("stats_chat", str(chat.id))
+    await update.message.reply_text(
+        f"Daily stats will be posted here every morning from {analytics.REPORT_HOUR}:00 (about yesterday). "
+        "/statshere now = yesterday's line now, /statshere off = stop.")
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/start - set up your profile\n/channels - channels I monitor for you (add one by sending its @username "
@@ -1317,7 +1344,9 @@ def build_application(token: str, allowed_users: set[int] | None = None, invite_
 
     # UpdateType.MESSAGE: new messages only. Without it, an EDITED message also reaches these
     # handlers, with update.message = None (the text is in update.edited_message) -> crashes.
-    text_only = filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND
+    # ChatType.PRIVATE: the bot also sits in the owner's stats group (/statshere); messages there
+    # (e.g. a reply to the daily line) must not reach the agent, setup or channel adding.
+    text_only = filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND
     app.add_handler(ConversationHandler(
         entry_points=[CommandHandler("start", start)],
         states={
@@ -1334,7 +1363,8 @@ def build_application(token: str, allowed_users: set[int] | None = None, invite_
         fallbacks=[CommandHandler("cancel", cancel)],
     ))
     # Edits only reach this handler (text_only accepts new messages only), so edits can't crash anything.
-    app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE & filters.TEXT, edited_answer))
+    app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE & filters.ChatType.PRIVATE & filters.TEXT,
+                                   edited_answer))
     app.add_handler(CommandHandler("channels", channels_cmd))
     app.add_handler(CommandHandler("saved", saved_cmd))
     app.add_handler(CommandHandler("deadlines", deadlines_cmd))
@@ -1345,11 +1375,13 @@ def build_application(token: str, allowed_users: set[int] | None = None, invite_
     app.add_handler(CommandHandler("feedback", feedback_cmd))
     app.add_handler(CommandHandler("feedbacks", feedbacks_cmd))  # owner only
     app.add_handler(CommandHandler("stats", stats_cmd))  # owner only
+    app.add_handler(CommandHandler("statshere", statshere_cmd))  # owner only: daily stats to a private group
     app.add_handler(CommandHandler("deletemydata", deletemydata_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     # a post forwarded from a channel adds that channel (before the text handlers: it has text too)
-    app.add_handler(MessageHandler(FORWARDED_FROM_CHANNEL & filters.UpdateType.MESSAGE, forwarded_post_msg))
+    app.add_handler(MessageHandler(FORWARDED_FROM_CHANNEL & filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE,
+                                   forwarded_post_msg))
     app.add_handler(MessageHandler(ADD_CHANNEL & text_only, add_channel_msg))
     app.add_handler(MessageHandler(text_only, text_msg))
     app.add_handler(CallbackQueryHandler(button))

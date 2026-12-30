@@ -140,6 +140,18 @@ CREATE TABLE IF NOT EXISTS post_items (
     PRIMARY KEY (post_id, item_id)
 );
 
+-- Owner settings (e.g. 'stats_chat' = the private group that gets the daily stats line, set with /statshere).
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
+-- One row per day whose stats line was sent (analytics.send_daily_report): sent once.
+CREATE TABLE IF NOT EXISTS daily_reports (
+    day     TEXT PRIMARY KEY,
+    sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Stored posts already re-read for a list split (pipeline.resplit_stored): never asked twice, whatever came out.
 CREATE TABLE IF NOT EXISTS split_checks (
     opportunity_id INTEGER PRIMARY KEY REFERENCES opportunities(id),
@@ -1097,6 +1109,37 @@ async def set_post_items(post_id: int, item_ids: list[int]) -> None:
         await db.execute("DELETE FROM post_items WHERE post_id = ?", (post_id,))
         await db.executemany("INSERT OR IGNORE INTO post_items (post_id, item_id, position) VALUES (?, ?, ?)",
                              [(post_id, item, i) for i, item in enumerate(item_ids) if item != post_id])
+        await db.commit()
+
+
+async def get_setting(key: str) -> str | None:
+    async with _connect() as db:
+        async with db.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cur:
+            row = await cur.fetchone()
+            return row["value"] if row else None
+
+
+async def set_setting(key: str, value: str | None) -> None:
+    """value None deletes the setting."""
+    async with _connect() as db:
+        if value is None:
+            await db.execute("DELETE FROM settings WHERE key = ?", (key,))
+        else:
+            await db.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+        await db.commit()
+
+
+async def claim_daily_report(day: str) -> bool:
+    async with _connect() as db:
+        cur = await db.execute("INSERT INTO daily_reports (day) VALUES (?) ON CONFLICT DO NOTHING", (day,))
+        await db.commit()
+        return cur.rowcount == 1
+
+
+async def release_daily_report(day: str) -> None:
+    async with _connect() as db:
+        await db.execute("DELETE FROM daily_reports WHERE day = ?", (day,))
         await db.commit()
 
 

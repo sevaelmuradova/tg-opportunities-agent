@@ -180,6 +180,11 @@ async def run_forever(bot, threshold: int = 60) -> None:
             await digest.send_digests(bot)
         except Exception:
             logger.exception("Weekly digest check failed")
+        try:  # yesterday's stats line to the owner's private group (/statshere), once a day
+            import analytics
+            await analytics.send_daily_report(bot)
+        except Exception:
+            logger.exception("Daily stats report failed")
         if datetime.now().hour >= REMINDER_HOUR:  # weekly learning from feedback (learning.py)
             try:
                 await learning.run_weekly(threshold)

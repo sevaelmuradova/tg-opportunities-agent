@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sift stats</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --text: #1b1f24; --muted: #66707c; --line: #e3e6ea;
+  --applied: #1a7f5a; --saved: #3aa676; --opened: #8fb3e0; --dismissed: #d9534f; --silent: #c4c9d0;
+  --accent: #3366cc; --warn: #c77700;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14171b; --card: #1d2126; --text: #e8eaed; --muted: #9aa3ad; --line: #2e343b;
+    --silent: #4a5058; --opened: #5b7fae;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; justify-content: space-between; }
+h1 { font-size: 22px; margin: 0; }
+h2 { font-size: 16px; margin: 0 0 4px; }
+.hint { color: var(--muted); font-size: 12.5px; margin: 0 0 12px; }
+.days button { border: 1px solid var(--line); background: var(--card); color: var(--text); padding: 5px 12px; border-radius: 6px; cursor: pointer; }
+.days button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin: 16px 0; }
+.two { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; min-width: 0; }
+.kpi .v { font-size: 24px; font-weight: 650; }
+.kpi .l { color: var(--muted); font-size: 12.5px; }
+.bad { color: var(--dismissed); } .good { color: var(--saved); }
+.funnel .row { display: grid; grid-template-columns: minmax(140px, 260px) 1fr 90px; gap: 10px; align-items: center; margin: 6px 0; }
+.bar { height: 18px; background: var(--accent); border-radius: 4px; min-width: 2px; }
+.drop { color: var(--dismissed); font-size: 12px; }
+.chart { position: relative; height: 260px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--muted); font-weight: 600; cursor: pointer; }
+.mix { display: flex; height: 10px; width: 120px; border-radius: 3px; overflow: hidden; background: var(--silent); }
+.mix span { display: block; height: 100%; }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12.5px; color: var(--muted); margin-bottom: 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+#error { display: none; color: var(--dismissed); }
+@media (max-width: 560px) { .funnel .row { grid-template-columns: 1fr 70px; } .funnel .row .bar-wrap { grid-column: 1 / -1; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Sift stats</h1><div class="hint" id="generated">loading…</div></div>
+    <div class="days" id="days"></div>
+  </header>
+  <p id="error"></p>
+
+  <div class="grid" id="kpis"></div>
+
+  <section class="card funnel">
+    <h2>Funnel: where people leave</h2>
+    <p class="hint">All time. Each step = users who reached it; red = lost since the step before.</p>
+    <div id="funnel"></div>
+  </section>
+
+  <section class="card">
+    <h2>Notifications and what people did with them</h2>
+    <p class="hint">Per day (Tashkent time). Saved/dismissed are counted on the day they were tapped.</p>
+    <div class="chart"><canvas id="c-daily"></canvas></div>
+  </section>
+
+  <div class="two">
+    <section class="card">
+      <h2>Accuracy by match score</h2>
+      <p class="hint">Should the threshold move? If a band is mostly dismissed / ignored, the bot sends too low.</p>
+      <div class="chart"><canvas id="c-band"></canvas></div>
+    </section>
+    <section class="card">
+      <h2>Why people dismiss</h2>
+      <p class="hint">The optional reason buttons after Dismiss. Tells you what kind of mistake the bot makes.</p>
+      <div class="chart"><canvas id="c-reasons"></canvas></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>By channel</h2>
+    <p class="hint">Channels whose posts are mostly dismissed or ignored are noise for these users.</p>
+    <div class="legend" id="legend"></div>
+    <div class="scroll"><table id="t-channel"></table></div>
+  </section>
+
+  <div class="two">
+    <section class="card"><h2>By eligibility verdict</h2><p class="hint">Do "unclear" posts get saved?</p>
+      <div class="scroll"><table id="t-elig"></table></div></section>
+    <section class="card"><h2>By kind of post</h2><p class="hint">program / internship / competition …</p>
+      <div class="scroll"><table id="t-type"></table></div></section>
+  </div>
+  <section class="card"><h2>By source</h2><p class="hint">live = new post · backfill = channel scan / catch-up · bandit = a borderline post sent to learn</p>
+    <div class="scroll"><table id="t-source"></table></div></section>
+
+  <section class="card">
+    <h2>Users</h2>
+    <p class="hint">Numbered by join date (no names or ids). Outcomes count notifications from the selected period.</p>
+    <div class="scroll"><table id="t-users"></table></div>
+  </section>
+
+  <div class="two">
+    <section class="card">
+      <h2>Active and new users</h2><p class="hint">Active = sent a message or tapped a button that day.</p>
+      <div class="chart"><canvas id="c-users"></canvas></div>
+    </section>
+    <section class="card">
+      <h2>AI calls</h2><p class="hint" id="ai-hint"></p>
+      <div class="chart"><canvas id="c-ai"></canvas></div>
+    </section>
+  </div>
+
+  <p class="hint">Outcome per notification: applied &gt; latest of saved/dismissed &gt; opened Details &gt; no reaction.
+    Bots can't see reading, so "no reaction" can still mean read and ignored.</p>
+</main>
+<script>
+const OUT = ["applied", "saved", "opened", "dismissed", "no reaction"];
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const COLOR = () => ({applied: css("--applied"), saved: css("--saved"), opened: css("--opened"),
+                      dismissed: css("--dismissed"), "no reaction": css("--silent")});
+const pct = x => Math.round(x * 100) + "%";
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+let days = 30, charts = {};
+try { days = +localStorage.getItem("days") || 30; } catch (e) {}
+
+function chart(id, config) {
+  if (charts[id]) charts[id].destroy();
+  Chart.defaults.color = css("--muted");
+  Chart.defaults.borderColor = css("--line");
+  charts[id] = new Chart(document.getElementById(id), {...config,
+    options: {maintainAspectRatio: false, responsive: true, interaction: {mode: "index", intersect: false}, ...config.options}});
+}
+
+function mixBar(g) {
+  const c = COLOR();
+  return `<div class="mix">${OUT.map(o => g[o] ? `<span style="width:${100 * g[o] / g.notified}%;background:${c[o]}"></span>` : "").join("")}</div>`;
+}
+
+function groupTable(id, rows, label) {
+  const head = `<tr><th>${label}</th><th>notified</th><th>mix</th><th>saved %</th><th>dismissed %</th><th>no reaction %</th>${OUT.map(o => `<th>${o}</th>`).join("")}</tr>`;
+  const body = rows.map(g => `<tr><td>${esc(g.name)}</td><td>${g.notified}</td><td>${mixBar(g)}</td>
+    <td class="${g.save_rate >= .2 ? "good" : ""}">${pct(g.save_rate)}</td>
+    <td class="${g.dismiss_rate >= .4 ? "bad" : ""}">${pct(g.dismiss_rate)}</td><td>${pct(g.silent_rate)}</td>
+    ${OUT.map(o => `<td>${g[o]}</td>`).join("")}</tr>`).join("");
+  document.getElementById(id).innerHTML = head + (body || `<tr><td colspan="10">no notifications in this period</td></tr>`);
+}
+
+function render(d) {
+  const k = d.kpi;
+  document.getElementById("generated").textContent = `last ${d.days} days · generated ${d.generated}`;
+  const tiles = [
+    [k.users, "users (all time)"], [k.active_7d, "active, last 7 days"], [k.notified, "notifications"],
+    [pct(k.save_rate), "saved or applied", k.save_rate >= .2 ? "good" : "bad"],
+    [pct(k.dismiss_rate), "dismissed", k.dismiss_rate >= .4 ? "bad" : ""],
+    [pct(k.silent_rate), "no reaction", k.silent_rate >= .5 ? "bad" : ""],
+    [k.applied, "applied"], [k.ai_calls, "AI calls"], [k.ai_429, "rate-limited (429)", k.ai_429 ? "bad" : "good"]];
+  document.getElementById("kpis").innerHTML = tiles.map(([v, l, cls]) =>
+    `<div class="card kpi"><div class="v ${cls || ""}">${v}</div><div class="l">${l}</div></div>`).join("");
+
+  const top = Math.max(1, d.funnel[0].users);
+  document.getElementById("funnel").innerHTML = d.funnel.map((s, i) => {
+    const lost = i > 0 && i < d.funnel.length - 1 ? d.funnel[i - 1].users - s.users : 0;
+    return `<div class="row"><div>${esc(s.step)}</div><div class="bar-wrap"><div class="bar" style="width:${100 * s.users / top}%"></div></div>
+      <div><b>${s.users}</b> ${lost > 0 ? `<span class="drop">−${lost}</span>` : ""}</div></div>`;
+  }).join("");
+
+  const labels = d.daily.map(r => r.day.slice(5));
+  const c = COLOR();
+  chart("c-daily", {type: "bar", data: {labels, datasets: [
+    {label: "notifications", data: d.daily.map(r => r.notified), backgroundColor: css("--silent")},
+    {label: "saved", data: d.daily.map(r => r.saved), backgroundColor: c.saved},
+    {label: "dismissed", data: d.daily.map(r => r.dismissed), backgroundColor: c.dismissed},
+    {label: "applied", data: d.daily.map(r => r.applied), backgroundColor: c.applied}]}});
+
+  chart("c-band", {type: "bar", data: {labels: d.by_band.map(b => b.name + ` (${b.notified})`),
+    datasets: OUT.map(o => ({label: o, data: d.by_band.map(b => b.notified ? 100 * b[o] / b.notified : 0), backgroundColor: c[o]}))},
+    options: {scales: {x: {stacked: true}, y: {stacked: true, max: 100, ticks: {callback: v => v + "%"}}},
+              plugins: {tooltip: {callbacks: {label: t => `${t.dataset.label}: ${t.raw.toFixed(0)}%`}}}}});
+
+  chart("c-reasons", {type: "bar", data: {labels: d.dismiss_reasons.map(r => r.reason),
+    datasets: [{label: "dismissals", data: d.dismiss_reasons.map(r => r.count), backgroundColor: c.dismissed}]},
+    options: {indexAxis: "y", plugins: {legend: {display: false}}}});
+
+  document.getElementById("legend").innerHTML = OUT.map(o => `<span><i style="background:${c[o]}"></i>${o}</span>`).join("");
+  groupTable("t-channel", d.by_channel, "channel");
+  groupTable("t-elig", d.by_eligibility, "eligibility");
+  groupTable("t-type", d.by_type, "kind");
+  groupTable("t-source", d.by_source, "source");
+
+  const uh = ["#", "joined", "stage", "channels", "notified", "mix", "saved %", ...OUT, "msgs", "AI calls", "dismiss reasons", "last active"];
+  document.getElementById("t-users").innerHTML = `<tr>${uh.map(h => `<th>${h}</th>`).join("")}</tr>` + d.users.map(u => {
+    const g = {...u, notified: u.notified || 1};
+    return `<tr><td>${u.n}</td><td>${u.joined}</td><td class="${u.stage === "reacting" ? "" : "bad"}">${u.stage}</td>
+      <td>${u.channels}</td><td>${u.notified}</td><td>${u.notified ? mixBar(g) : ""}</td><td>${u.notified ? pct(u.save_rate) : "-"}</td>
+      ${OUT.map(o => `<td>${u[o]}</td>`).join("")}<td>${u.messages}</td><td>${u.calls}</td>
+      <td>${esc(Object.entries(u.dismiss_reasons).map(([r, n]) => `${r} ${n}`).join(", "))}</td><td>${u.last_active || "-"}</td></tr>`;
+  }).join("");
+
+  chart("c-users", {type: "line", data: {labels, datasets: [
+    {label: "active", data: d.daily.map(r => r.active_users), borderColor: css("--accent"), backgroundColor: css("--accent"), tension: .3},
+    {label: "new", data: d.daily.map(r => r.new_users), borderColor: c.saved, backgroundColor: c.saved, tension: .3}]}});
+  chart("c-ai", {type: "bar", data: {labels, datasets: [
+    {label: "ok", data: d.daily.map(r => r.ai_ok), backgroundColor: css("--opened")},
+    {label: "429", data: d.daily.map(r => r.ai_429), backgroundColor: css("--warn")},
+    {label: "failed", data: d.daily.map(r => r.ai_failed), backgroundColor: c.dismissed}]},
+    options: {scales: {x: {stacked: true}, y: {stacked: true}}}});
+  document.getElementById("ai-hint").textContent = "By purpose: " +
+    Object.entries(d.ai_by_purpose).map(([p, n]) => `${p} ${n}`).join(" · ") +
+    ` · tokens ${k.input_tokens.toLocaleString()} in / ${k.output_tokens.toLocaleString()} out`;
+}
+
+async function load() {
+  document.getElementById("days").innerHTML = [7, 14, 30, 90].map(n =>
+    `<button class="${n === days ? "on" : ""}" onclick="pick(${n})">${n} days</button>`).join(" ");
+  try {
+    const res = await fetch(`/api/data?days=${days}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    document.getElementById("error").style.display = "none";
+    render(await res.json());
+  } catch (e) {
+    const el = document.getElementById("error");
+    el.textContent = "Couldn't load the data (" + e.message + "). Is the bot running and the tunnel open?";
+    el.style.display = "block";
+  }
+}
+function pick(n) { days = n; try { localStorage.setItem("days", n); } catch (e) {} load(); }
+load();
+</script>
+</body>
+</html>

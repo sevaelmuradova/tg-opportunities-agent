@@ -7,6 +7,7 @@ import os
 from functools import partial
 
 import config  # noqa: F401  -- loads .env into os.environ
+import dashboard
 import db
 import gemini
 from bot import build_application, send_notification, set_commands
@@ -60,12 +61,15 @@ async def main() -> None:
         await app.updater.start_polling()
         reminder_task = asyncio.create_task(run_reminders(app.bot, settings["threshold"]))  # deadline alerts + "remind me on..."
         catch_up_task = asyncio.create_task(monitor.catch_up())  # posts published while the bot was off
+        stats_server = await dashboard.start()  # owner's private stats page, 127.0.0.1 only (SSH tunnel)
         logging.info("Bot, monitor and reminders running. Ctrl+C to stop.")
         try:
             await monitor.client.run_until_disconnected()
         finally:
             reminder_task.cancel()
             catch_up_task.cancel()
+            if stats_server is not None:
+                stats_server.close()
             await app.updater.stop()
             await app.stop()
 
