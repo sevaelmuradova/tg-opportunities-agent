@@ -4,6 +4,7 @@ bookkeeping. Users are numbered by join order; no names or Telegram ids leave th
 
 Days are LOCAL days (SQLite 'localtime' = the server's timezone, Asia/Tashkent): timestamps are stored UTC.
 """
+import json
 import logging
 from datetime import date, datetime, timedelta
 
@@ -200,6 +201,23 @@ async def setup_dropoff() -> dict:
             "stopped_at": [{"step": step, "question": name, "users": n} for (step, name), n in sorted(stopped.items())]}
 
 
+async def countries() -> list[dict]:
+    """Users per country (all profiles, all time). Read from each profile's location at query time, so
+    profiles saved before country recognition ("sorry, it is uzbekistan", "Tashkent") are counted
+    under their country too; anything unrecognised is shown as typed."""
+    from matcher import country_name, find_country
+    counts: dict[str, int] = {}
+    for r in await _rows("SELECT profile_data FROM user_profiles"):
+        try:
+            typed = str((json.loads(r["profile_data"] or "{}")).get("location") or "").strip()
+        except ValueError:
+            typed = ""
+        found = find_country(typed) if typed else None
+        name = country_name(found) if found else (f"not recognised: {typed[:30]}" if typed else "not given")
+        counts[name] = counts.get(name, 0) + 1
+    return [{"country": c, "users": n} for c, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
 async def per_user(days: int) -> list[dict]:
     """One row per user (numbered by join date, no ids/names) with their stage and outcome mix."""
     outcomes = await notification_outcomes(days)
@@ -290,6 +308,7 @@ async def dashboard_data(days: int = 30) -> dict:
                 "input_tokens": g["input_tokens"], "output_tokens": g["output_tokens"]},
         "funnel": await funnel(),
         "setup": await setup_dropoff(),
+        "countries": await countries(),
         "sent": await sent_messages(days),
         "daily": await daily(days),
         "by_band": sorted(_group(rows, lambda r: r["band"]),

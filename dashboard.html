@@ -72,6 +72,12 @@ th { color: var(--muted); font-weight: 600; cursor: pointer; }
   </section>
 
   <section class="card">
+    <h2>Where users are</h2>
+    <p class="hint">Country from each profile (all users, all time; older typed answers like "Tashkent" are read as their country).</p>
+    <div id="countries"></div>
+  </section>
+
+  <section class="card">
     <h2>Messages the bot sent on its own</h2>
     <p class="hint">Real Telegram messages, not chat replies (logged since 31 Dec). A notification is 2 messages (the post + the line under it); a channel-scan summary is 1.</p>
     <div class="grid" id="sent-kpis" style="margin:8px 0"></div>
@@ -193,6 +199,12 @@ function render(d) {
      <div class="row"><div>finished (with a channel)</div><div class="bar-wrap"><div class="bar" style="width:${100 * su.finished / suTop}%;background:var(--saved)"></div></div><div><b>${su.finished}</b></div></div>` +
     su.stopped_at.map(x => `<div class="row"><div>stopped at ${x.step}. ${esc(x.question)}</div><div class="bar-wrap"><div class="bar" style="width:${100 * x.users / suTop}%;background:var(--dismissed)"></div></div><div><b>${x.users}</b></div></div>`).join("")
     + (su.started ? "" : `<p class="hint">No one has started the new setup yet.</p>`);
+
+  const co = d.countries || [];
+  const coTop = Math.max(1, ...co.map(c => c.users));
+  document.getElementById("countries").innerHTML = co.length
+    ? co.map(c => `<div class="row"><div>${esc(c.country)}</div><div class="bar-wrap"><div class="bar" style="width:${100 * c.users / coTop}%"></div></div><div><b>${c.users}</b></div></div>`).join("")
+    : `<p class="hint">No profiles yet.</p>`;
 
   const sm = d.sent || {total: 0, by_kind: {}, daily: [], avg_per_user_day: 0, max_user_day: 0};
   document.getElementById("sent-kpis").innerHTML = [

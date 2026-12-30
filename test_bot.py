@@ -2862,6 +2862,19 @@ async def test_dashboard() -> None:
           len(data["daily"]) == 30 and data["users"] and data["users"][0]["n"] == 1
           and not any("user_id" in u for u in data["users"]) and str(USER_ID) not in json.dumps(data["users"]))
 
+    real_rows = analytics._rows
+    async def fake_rows(sql, params=()):
+        return [{"profile_data": json.dumps({"location": v})} for v in
+                ("Uzbekistan", "sorry, it is uzbekistan", "Tashkent", "kazakhstan", "chill", "")]
+    analytics._rows = fake_rows
+    try:
+        places = {c["country"]: c["users"] for c in await analytics.countries()}
+    finally:
+        analytics._rows = real_rows
+    check("countries: old typed answers counted under their country, unrecognised shown as typed",
+          places == {"Uzbekistan": 3, "Kazakhstan": 1, "not recognised: chill": 1, "not given": 1}
+          and "countries" in data)
+
     async def get(path, host="localhost:8080", method="GET"):
         return await dashboard.handle_request(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
     page, api, evil = await get("/"), await get("/api/data?days=7"), await get("/api/data", host="evil.example")
