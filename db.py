@@ -140,6 +140,12 @@ CREATE TABLE IF NOT EXISTS post_items (
     PRIMARY KEY (post_id, item_id)
 );
 
+-- Stored posts already re-read for a list split (pipeline.resplit_stored): never asked twice, whatever came out.
+CREATE TABLE IF NOT EXISTS split_checks (
+    opportunity_id INTEGER PRIMARY KEY REFERENCES opportunities(id),
+    checked_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS opportunity_embeddings (
     opportunity_id INTEGER REFERENCES opportunities(id),
     model          TEXT,
@@ -1091,6 +1097,26 @@ async def set_post_items(post_id: int, item_ids: list[int]) -> None:
         await db.execute("DELETE FROM post_items WHERE post_id = ?", (post_id,))
         await db.executemany("INSERT OR IGNORE INTO post_items (post_id, item_id, position) VALUES (?, ?, ?)",
                              [(post_id, item, i) for i, item in enumerate(item_ids) if item != post_id])
+        await db.commit()
+
+
+async def split_checked(opportunity_id: int) -> bool:
+    async with _connect() as db:
+        async with db.execute("SELECT 1 FROM split_checks WHERE opportunity_id = ?", (opportunity_id,)) as cur:
+            return await cur.fetchone() is not None
+
+
+async def mark_split_checked(opportunity_id: int) -> None:
+    async with _connect() as db:
+        await db.execute("INSERT OR IGNORE INTO split_checks (opportunity_id) VALUES (?)", (opportunity_id,))
+        await db.commit()
+
+
+async def set_raw_text(opportunity_id: int, raw_text: str) -> None:
+    """An old single-opportunity row of a list post gets its own lines as raw_text, so the full post text
+    can become the list post's row (raw_text is the dedup / lookup key)."""
+    async with _connect() as db:
+        await db.execute("UPDATE opportunities SET raw_text = ? WHERE id = ?", (raw_text, opportunity_id))
         await db.commit()
 
 

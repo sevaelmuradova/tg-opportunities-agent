@@ -77,8 +77,13 @@ internships?"). Questions asking for advice about what kinds of opportunities su
 ("from this channel" right after it came up). A general question ("any that match me?", "anything \
 new?") searches ALL channels: no channel, even if an earlier turn was about one.
 - A quoted post that "lists several opportunities" ([BOT: ...] tag) or a bot reply listing #IDs: \
-"these / from this list / which fit me" is about exactly those IDs (get_opportunity_details for one; \
-for several, answer from the tag/reply). Never present other search results as if they were in the list.
+"these / from this / anything for me / which fit me" is about ALL those IDs together -> general_question \
+(the tag already has every verdict); NEVER get_opportunity_details for one of them unless the user \
+names or highlights that one item. Never present other search results as if they were in the list.
+- A quoted post tagged "stored opportunity #N" (ONE opportunity): "this / from this / anything here for \
+me" is about #N only -> get_opportunity_details for #N. Search for others only if the user asks for more.
+- The user highlighted part of the quoted message ("THE USER HIGHLIGHTED", or the tag names "the user \
+highlighted #N"): the question is about that part / #N only, not the first item of the post.
 - If nothing else fits (advice, explanations, greetings), use general_question.
 - Channels can't be added or removed with a tool: for such requests use general_question (the bot adds \
 a channel when the user sends its @username; /channels lists and removes them). NEVER use remember \
@@ -180,8 +185,15 @@ short lines separated from the next by a blank line: "#ID Title, place" then "cl
 with each #ID are added under your message automatically, so don't paste long details or every link; \
 the user taps a button or asks "tell me more about #ID" for the full details.
 - Which items of a post or list fit the user: name only the ones that fit; the rest get one short \
-line ("the others don't fit your profile"), no reasons. Give the reason for a non-fit only when the \
-user asks why (owner's choice).
+line ("the others don't fit your profile"), no reasons. If none fit ("NONE of these fit"), the whole \
+reply is one short line (e.g. "nothing from this post fits your profile"): no item named, no reasons. \
+Same for one post that doesn't fit: say it doesn't fit, without why, unless asked. Give the reason for a non-fit only when the \
+user asks why (owner's choice). Never call opportunities from a search "from this post / from your \
+list" unless the [BOT: ...] tag lists them for that post; other suggestions are labelled as other posts. \
+"Why don't they fit?" after such a list: give the reason for EACH non-fitting item (from the tag or your \
+earlier message's "(Also in this post, not a fit ...)" note), one short line each.
+- Never promise to watch, keep an eye on, or tell the user about something later unless a tool in this \
+turn set that up (set_reminder, save): the bot does not follow single posts on its own.
 - When dates matter, mention the deadline and how many days are left if given (use the result's \
 days_left, never count days yourself). Write "days left" in the reply's own language with correct \
 grammar for the number (in Russian the verb agrees with the number and usually comes first).

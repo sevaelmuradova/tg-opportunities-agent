@@ -1,5 +1,6 @@
 """Run: python test_bot.py  (offline: fake Telegram objects, temp DB, agent/pipeline stubbed - no API calls)"""
 import asyncio
+import re
 import json
 import itertools
 import os
@@ -2639,6 +2640,127 @@ async def test_digest_and_forwards() -> None:
     await db.remove_channel(uid, "@DigestChan")
 
 
+async def test_old_list_post_resplit() -> None:
+    print("\n35. A list post stored before the split as ONE opportunity is split when forwarded or quoted")
+    import pipeline
+    pipeline.post_fetcher = None
+    from models import ListedOpportunity
+    from telegram import Chat, MessageOriginChannel
+    uid = str(USER_ID)
+    await db.store_user_profile(uid, bot.UserProfile(location="Uzbekistan", age=18, education_level="gap_year",
+                                                     fields_of_interest=["economics"], skills=[], languages=[], goals="x"))
+    await db.add_channel(uid, "@RueArchive")
+    jan15, jan31 = date.today() + timedelta(days=17), date.today() + timedelta(days=33)
+
+    def data(title, deadline=None, cls=OpportunityData, **extra):
+        fields = dict(title=title, type="program", deadline_raw=deadline and deadline.isoformat(), deadline_parsed=deadline,
+                      eligibility_requirements=None, eligible_countries=[], education_level=["high school"],
+                      eligible_fields=[], benefits=[], funding_details=None, country="", apply_url=None,
+                      application_fee=None, summary=title, is_opportunity=True, original_language="en")
+        return cls(**(fields | extra))
+
+    post = ("// international high school #opportunities: summer programs\n\n"
+            "(ESPR) European Summer Program on Rationality\nwhere: UK\ncost: fully funded\n"
+            "deadline: apps will open soon\nlink: click (https://espr.camp)\n\n"
+            "Franklin University Switzerland High School Summer Program\nwhere: lugano\ncost: $3k\n"
+            "deadline: jan 15\nlink: click (https://fus.edu/summer)\n\n"
+            "Hong Kong University Summer Institute\nwhere: HK\ncost: $1,5k\ndeadline: jan 31\n"
+            "link: click (https://hku.hk/summer)")
+    franklin_title = "Franklin University Switzerland High School Summer Program"
+    old_id = await db.store_opportunity(data(franklin_title, jan15, country="Switzerland"), post, "@RueArchive")
+    await db.store_match_result(old_id, MatchResult(opportunity_title=franklin_title, passed_hard_filters=True,
+                                relevance_score=30, match_explanation="x", action="not_for_you", fit_score=30,
+                                eligibility="eligible"), uid)
+    await db.record_action(old_id, uid, "saved")
+    items = [data("(ESPR) European Summer Program on Rationality", cls=ListedOpportunity,
+                  source_excerpt=post.split("\n\n")[1], apply_url="https://espr.camp"),
+             data(franklin_title, jan15, cls=ListedOpportunity, source_excerpt=post.split("\n\n")[2],
+                  apply_url="https://fus.edu/summer", country="Switzerland"),
+             data("Hong Kong University Summer Institute", jan31, cls=ListedOpportunity,
+                  source_excerpt=post.split("\n\n")[3], apply_url="https://hku.hk/summer")]
+
+    async def score(opp, profile, feedback=None, notes=None, raw_text=None, **kw):
+        fit = 75 if "Hong Kong" in opp.title else 30
+        return MatchResult(opportunity_title=opp.title, passed_hard_filters=True, relevance_score=fit,
+                           match_explanation="x", action="worth_a_look" if fit > 50 else "not_for_you",
+                           fit_score=fit, eligibility="eligible")
+    match = AsyncMock(side_effect=score)
+    split = AsyncMock(return_value=items)
+
+    def forwarded(text, message_id):
+        update = make_update(text)
+        update.message.forward_origin = MessageOriginChannel(
+            date=datetime.now(timezone.utc), chat=Chat(id=-1004, type="channel", username="RueArchive"),
+            message_id=message_id)
+        return update
+    ctx = make_context()
+    ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="RueArchive")
+    with patch("pipeline.extract_listed", split), patch("pipeline.match_opportunity", match), \
+            patch("pipeline.extract_opportunity", AsyncMock(side_effect=AssertionError("no extraction"))):
+        update = forwarded(post, 300)
+        await bot.forwarded_post_msg(update, ctx)
+        reply = update.message.reply_text.call_args.args[0]
+        list_row = await db.get_opportunity_by_raw_text(post)
+        listed = await db.get_post_items(list_row["id"]) if list_row else []
+        check("forwarding the old one-opportunity post splits it: one call, every program is its own item",
+              split.await_count == 1 and len(listed) == 3 and list_row["id"] != old_id
+              and not list_row["is_opportunity"])
+        check("...the old row stays Franklin (same #ID, its save and match kept), its raw text = its own lines",
+              listed[1]["id"] == old_id and await db.latest_action(old_id, uid) == "saved"
+              and (await db.get_opportunity_by_id(old_id))["raw_text"].startswith("Franklin"))
+        hk = listed[2]["id"]
+        check("...the reply shows only what fits (Hong Kong), not Franklin",
+              f"#{hk}" in reply and "From this post" in reply and f"#{old_id} " not in reply)
+        update = forwarded(post, 300)
+        await bot.forwarded_post_msg(update, ctx)
+        check("...forwarding it again: no new call (the split post is reused)", split.await_count == 1)
+        note = (await db.get_recent_chat(uid))[-1]["text"]
+        check("...the chat memory names each non-fit WITH its reason, so 'why don't they fit?' covers all",
+              f"#{old_id}" in note and "not really your field" in note and "no deadline" in note)
+
+    # quoted (Telegram Reply) instead of forwarded: a second old post, split from the quote tag
+    post2 = post.replace("summer programs", "winter programs")
+    old2 = await db.store_opportunity(data(franklin_title + " Winter", jan15), post2, "@RueArchive")
+    quote = SimpleNamespace(
+        reply_to_message=SimpleNamespace(text=post2.replace(" (https://espr.camp)", ""), caption=None,
+                                         from_user=SimpleNamespace(is_bot=False), reply_markup=None,
+                                         forward_origin=forwarded(post2, 301).message.forward_origin),
+        from_user=SimpleNamespace(id=USER_ID))
+    split2 = AsyncMock(return_value=[i.model_copy(update={"title": i.title + " Winter"}) for i in items])
+    with patch("pipeline.extract_listed", split2), patch("pipeline.match_opportunity", match):
+        tag = await bot.quoted_post_tag(quote)
+    quote.quote = SimpleNamespace(text="Hong Kong University Summer Institute")
+    focused = await bot.quoted_post_tag(quote)
+    check("highlighting one program of a quoted list -> the tag says the question is about that #ID only",
+          "highlighted #" in focused and "Hong Kong" in focused.split("highlighted")[1][:80]
+          and "THE USER HIGHLIGHTED" in bot.replied_text(quote))
+    check("...the tag states in code which items fit (✗ ones never called a fit)",
+          "Fit for this user: #" in focused and "never call it a fit" in focused)
+    check("quoting an old one-opportunity list post -> split, the tag lists every program with a verdict",
+          split2.await_count == 1 and len(set(re.findall(r"#\d+ \"", tag))) == 3 and f"#{old2}" in tag and "never present other" in tag
+          and "looks like a fit" in tag)
+
+    # a normal single post with two links: checked once, then never again
+    single = "Oxford Economics Essay Prize 2027\nDeadline: jan 31\nRules: https://ox.ac.uk/prize\nApply: https://forms.ox.ac.uk/x"
+    one = await db.store_opportunity(data("Oxford Economics Essay Prize 2027", jan31), single, "@RueArchive")
+    one_split = AsyncMock(return_value=[data("Oxford Economics Essay Prize 2027", jan31, cls=ListedOpportunity,
+                                             source_excerpt=single)])
+    row = await db.get_opportunity_by_id(one)
+    with patch("pipeline.extract_listed", one_split):
+        first = await pipeline.resplit_stored(row, single, "@RueArchive")
+        second = await pipeline.resplit_stored(row, single, "@RueArchive")
+    check("a real single post with 2 links: one check, kept as is, never re-checked",
+          first is None and second is None and one_split.await_count == 1
+          and (await db.get_opportunity_by_id(one))["raw_text"] == single)
+    tag = await bot.quoted_post_tag(SimpleNamespace(
+        reply_to_message=SimpleNamespace(text=single, caption=None, from_user=SimpleNamespace(is_bot=False),
+                                         reply_markup=None, forward_origin=forwarded(single, 302).message.forward_origin),
+        from_user=SimpleNamespace(id=USER_ID)))
+    check("quoting a single opportunity -> its #ID + 'answer about this post only, others are NOT from it'",
+          f"#{one}" in tag and "this post only" in tag and "NOT" in tag)
+    await db.remove_channel(uid, "@RueArchive")
+
+
 async def test_debounce() -> None:
     print("\n34. Debouncer: quick consecutive messages are answered once, together")
     seen = []
@@ -2706,6 +2828,7 @@ async def main() -> None:
     await test_list_posts()
     await test_digest_and_forwards()
     await test_debounce()
+    await test_old_list_post_resplit()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

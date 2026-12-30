@@ -655,7 +655,8 @@ def forwarded_summary(results: list[dict]) -> tuple[str, object, str]:
     fitting = [r for r in results if _fits(r["match"], r["opportunity"])]
     others = [r for r in results if r not in fitting]
     note = ("\n(Also in this post, not a fit, not shown: "
-            + ", ".join(f"#{r['opportunity_id']} {r['opportunity']['title']}" for r in others) + ")") if others else ""
+            + "; ".join(f"#{r['opportunity_id']} {r['opportunity']['title']} ({_verdict(r['match'], r['opportunity'])})"
+                        for r in others) + ")") if others else ""
     if not fitting:
         return "Nothing from this post fits your profile.", None, note
     lines = [f"From this post, {'this fits' if len(fitting) == 1 else 'these fit'} you:"]
@@ -961,7 +962,18 @@ def replied_text(message) -> str | None:
     if not text:
         return None
     who = "the bot" if getattr(replied.from_user, "is_bot", False) else "the user"
+    if part := highlighted(message):
+        return f"(from {who}) {text}\n[THE USER HIGHLIGHTED ONLY THIS PART; the question is about it: \"{part}\"]"
     return f"(from {who}) {text}"
+
+
+def highlighted(message) -> str | None:
+    """The part of the replied-to message the user selected (Telegram's quote reply), or None.
+    Seen: "what about this one" with only "Hong Kong University Summer Institute" highlighted in a list
+    post was answered about the post's first item (ESPR)."""
+    quote = getattr(message, "quote", None)
+    text = getattr(quote, "text", None)
+    return text.strip() if isinstance(text, str) and text.strip() else None
 
 
 async def quoted_post_tag(message) -> str:
@@ -983,23 +995,56 @@ async def quoted_post_tag(message) -> str:
     if found is None:
         return ("[BOT: this quoted post is NOT in the bot's database, so it has no ID; never name or guess one. "
                 "Answer from the quoted text; it can't be saved or tracked.] ")
-    if items := await db.get_post_items(found["id"]):  # a list post, split into its opportunities
-        user_id = str(message.from_user.id) if getattr(message, "from_user", None) else None
-        listed = []
+    user_id = str(message.from_user.id) if getattr(message, "from_user", None) else None
+    items = await db.get_post_items(found["id"]) or await _resplit_quoted(found["id"], channel, user_id)
+    if items:  # a list post, split into its opportunities
+        listed, fitting = [], []
         for o in items:
             match = await db.get_latest_match(o["id"], user_id) if user_id else None
             verdict = _verdict(match, o) if match else "not checked for the user yet"
             listed.append(f"#{o['id']} \"{o['title']}\" ({_deadline_words(o)}; {verdict})")
+            if verdict.startswith(("✓", "⚠️")):
+                fitting.append(f"#{o['id']}")
+        # Decided in code: seen, an item marked "✗ no deadline" answered as the one that fits.
+        fits = (f"Fit for this user: {', '.join(fitting)} only; every ✗ item does NOT fit, never call it a fit."
+                if fitting else "NONE of these fit this user: say so; never present any of them as a fit.")
+        part = highlighted(message)
+        meant = next((o for o in items if part and (db.same_titled(part, o["title"])
+                                                    or o["title"].lower() in part.lower()
+                                                    or part.lower() in o["title"].lower())), None)
+        focus = (f" The user highlighted #{meant['id']} \"{meant['title']}\": the question is about #{meant['id']} ONLY."
+                 if meant else "")
         return (f"[BOT: this quoted post lists several opportunities, stored separately: {'; '.join(listed)}. "
-                "Answer about exactly these IDs (the one the user means, or each), using these verdicts; "
-                "never present other opportunities as if they were in this list.] ")
+                f"{fits}{focus} Answer about exactly these IDs (the one the user means, or each), using these "
+                "verdicts; never present other opportunities as if they were in this list.] ")
     if not found["is_opportunity"]:
         # Seen: "nothing from that post fits your profile" for a digest the bot had never matched at all.
         return (f"[BOT: this quoted post is stored as #{found['id']} but the bot read it as NOT an opportunity "
                 f"(kind: {found.get('type') or 'other'}; \"{found['title']}\"), so it was never matched to the "
                 "user's profile. Say that plainly (e.g. that you read it as a digest/announcement, not something "
                 "to apply to); do NOT say nothing in it fits their profile.] ")
-    return f"[BOT: this quoted post is stored opportunity #{found['id']} \"{found['title']}\"; use this ID.] "
+    # Seen: "anything that fits me from these?" under a one-opportunity post -> a search, shown as "from your list".
+    return (f"[BOT: this quoted post is stored opportunity #{found['id']} \"{found['title']}\"; use this ID. "
+            "Answer about this post only; if you also suggest other opportunities, say clearly they are NOT "
+            "from this post.] ")
+
+
+async def _resplit_quoted(opportunity_id: int, channel: str | None, user_id: str | None) -> list[dict]:
+    """A quoted post stored before list posts were split: split it now (pipeline.resplit_stored, once per
+    post) and match the items for this user, so the tag can list them with verdicts. [] if it isn't a
+    list post; any failure -> [] (the answer goes on with the stored row)."""
+    import pipeline
+    try:
+        row = await db.get_opportunity_by_id(opportunity_id)
+        units = row and await pipeline.resplit_stored(row, row["raw_text"], channel or row.get("source_channel"))
+        if not units:
+            return []
+        if user_id and (profile := await db.get_user_profile(user_id)) is not None:
+            await pipeline.score_units(user_id, profile, units, reuse_matches=True)
+        return [o for u in units if (o := await db.get_opportunity_by_id(u.id)) is not None]
+    except Exception:
+        logger.exception("Couldn't split quoted post #%s", opportunity_id)
+        return []
 
 
 # Debouncer: people often split one request over several quick messages ("any internships" / "in

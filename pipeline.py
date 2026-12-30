@@ -5,7 +5,8 @@ from typing import Awaitable, Callable, NamedTuple
 
 from db import (earlier_versions, find_listed_original, get_feedback_examples, get_latest_match, get_memories,
                 get_opportunity_by_raw_text, get_post_items, get_user_profile, latest_action, link_post_items,
-                record_action, set_post_items, store_match_result, store_opportunity)
+                mark_split_checked, record_action, same_titled, set_post_items, set_raw_text, split_checked,
+                store_match_result, store_opportunity)
 from eligibility import links_in, useful_link
 from extract import extract_listed, extract_opportunity
 from gemini import usage as gemini_usage
@@ -141,13 +142,29 @@ TELEGRAM_POST_LINK = re.compile(r"https?://t\.me/(?:s/)?\w+/\d+", re.I)  # a lin
 
 
 async def resplit_stored(row: dict, text: str, source_channel: str | None, post_date=None) -> list[Unit] | None:
-    """A list post stored as one digest BEFORE list posts were split (no items, not an opportunity) and
-    asked about now (forwarded): split it (1 Gemini call). None if it isn't one or splitting fails."""
-    if row["is_opportunity"] or row.get("type") != "reminder" or await get_post_items(row["id"]):
+    """A list post stored BEFORE list posts were split, asked about now (forwarded or quoted): split it
+    (1 Gemini call, once per post: split_checks). Two old shapes: a digest kept as one non-opportunity
+    'reminder', or one opportunity of the list kept as the whole post (seen: a rue's archive post with
+    ESPR, Wentworth, Franklin, Hong Kong… stored only as Franklin). None if it isn't one or splitting fails."""
+    old_digest = not row["is_opportunity"] and row.get("type") == "reminder"
+    if not (old_digest or row["is_opportunity"]) or await get_post_items(row["id"]) or await split_checked(row["id"]):
         return None
     if not is_list_post(text, _as_opportunity(row).model_copy(update={"listed_count": 2})):
         return None
-    return await _split_list_post(text, source_channel, post_date, _as_opportunity(row))
+    listed = await _list_items(text, source_channel, post_date)
+    if listed is None:
+        return None  # (a failed call isn't marked: tried again next time)
+    await mark_split_checked(row["id"])
+    if len(listed) < 2:
+        return None
+    if row["is_opportunity"]:
+        # The row stays that one opportunity (its matches, saves and notifications point at it) with its
+        # own lines as raw_text; the full text becomes the list post's row, the item finds the row again.
+        own = next((i for i in listed if same_titled(i.title, row["title"]) or i.title == row["title"]), None)
+        excerpt = own.source_excerpt.strip() if own else ""
+        await set_raw_text(row["id"], excerpt if excerpt and excerpt != text.strip()
+                           else f"{row['title']}\n{row.get('summary') or ''}")
+    return await _store_list(text, source_channel, _as_opportunity(row), listed)
 
 
 def is_list_post(text: str, opportunity: OpportunityData) -> bool:
@@ -158,17 +175,28 @@ def is_list_post(text: str, opportunity: OpportunityData) -> bool:
     return opportunity.listed_count >= 2 and len(links) >= 2
 
 
-async def _split_list_post(text: str, source_channel: str | None, post_date,
-                           opportunity: OpportunityData) -> list[Unit] | None:
-    """One more Gemini call for a list post. None (= keep the single extraction) if it fails or finds < 2."""
+async def _list_items(text: str, source_channel: str | None, post_date) -> list | None:
+    """The one extra Gemini call: the post's opportunities, or None if the call fails."""
     try:
         with gemini_usage("extract", []):
-            listed = await extract_listed(text, post_date)
+            return await extract_listed(text, post_date)
     except Exception as exc:
         logger.warning("List post from %s: splitting failed (%s); kept as one", source_channel, exc)
         return None
-    if len(listed) < 2:
+
+
+async def _split_list_post(text: str, source_channel: str | None, post_date,
+                           opportunity: OpportunityData) -> list[Unit] | None:
+    """One more Gemini call for a list post. None (= keep the single extraction) if it fails or finds < 2."""
+    listed = await _list_items(text, source_channel, post_date)
+    if listed is None or len(listed) < 2:
         return None
+    return await _store_list(text, source_channel, opportunity, listed)
+
+
+async def _store_list(text: str, source_channel: str | None, opportunity: OpportunityData,
+                      listed: list) -> list[Unit]:
+    """Store the list post (non-opportunity row) and each item (or reuse its own earlier post)."""
     # The post's own row must not look like one of its items: the first extraction often describes item 1
     # (same title/deadline/country -> the dedup index would merge item 1 into the post and lose it).
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), "list post")[:80]
