@@ -83,26 +83,50 @@ def buttons(markup: InlineKeyboardMarkup) -> list[tuple[str, str | None, str | N
 # ---------------------------------------------------------------- tests
 
 
+async def setup_progress(user_id: str):
+    import aiosqlite
+    async with aiosqlite.connect(os.environ["DB_PATH"]) as conn:
+        async with conn.execute("SELECT step, step_name, finished_at FROM setup_progress WHERE user_id = ?",
+                                (user_id,)) as cur:
+            return await cur.fetchone()
+
+
 async def test_start_flow() -> None:
-    print("\n===== 1. /start creates a profile =====")
+    print("\n===== 1. /start creates a profile (5 questions, mostly buttons) =====")
     ctx = make_context()
-    state = await bot.start(make_update("/start"), ctx)
-    steps = [(bot.got_education, "gap year", bot.INTERESTS), (bot.got_interests, "ML, NLP, entrepreneurship", bot.SKILLS),
-             (bot.got_skills, "Python, ML engineering", bot.LANGUAGES),
-             (bot.got_languages, "Uzbek; Russian, English (IELTS 7)", bot.LOCATION), (bot.got_location, "Uzbekistan", bot.AGE)]
-    order_ok, answer_ids = True, {}
-    for handler, answer, next_state in steps:
-        update = make_update(answer)
-        answer_ids[handler.__name__] = update.message.message_id
-        order_ok &= await handler(update, ctx) == next_state
-    check("7 questions in order: education, interests, skills, languages, location, age, goals", order_ok)
-    bad_age = make_update("nineteen")
-    check("invalid age is asked again", await bot.got_age(bad_age, ctx) == bot.AGE)
-    await bot.got_age(make_update("19"), ctx)
-    goals = make_update("ML research and international programs")
-    state = await bot.got_goals(goals, ctx)
+    hello = make_update("/start")
+    await bot.start(hello, ctx)
+    intro = hello.message.last_reply()
+    check("intro: 5 questions, no /deletemydata line", "5 quick questions" in intro and "1/5" in intro
+          and "deletemydata" not in intro)
+    keyboard = hello.message.reply_text.call_args.kwargs["reply_markup"].keyboard
+    labels = [b.text for row in keyboard for b in row]
+    check("education buttons: middle school added, phd gone", "middle school" in labels and "phd" not in labels)
+    check("step 1 recorded", (await setup_progress(USER))[:2] == (1, "education"))
+
+    edu = make_update("gap year")
+    check("education -> country question with Uzbekistan / Other",
+          await bot.got_education(edu, ctx) == bot.LOCATION
+          and [b.text for row in edu.message.reply_text.call_args.kwargs["reply_markup"].keyboard for b in row]
+          == ["Uzbekistan", "Other"])
+    other = make_update("Other")
+    check("'Other' -> asks to type the country, stays on the question",
+          await bot.got_location(other, ctx) == bot.LOCATION and "Type the country" in other.message.last_reply())
+    country = make_update("Uzbekistan")
+    check("a country -> age", await bot.got_location(country, ctx) == bot.AGE)
+    check("invalid age is asked again", await bot.got_age(make_update("nineteen"), ctx) == bot.AGE)
+    check("age -> fields", await bot.got_age(make_update("19"), ctx) == bot.INTERESTS)
+    fields = make_update("ML, NLP, entrepreneurship")
+    answer_ids = {"location": country.message.message_id}
+    check("fields -> English level buttons (no 'what are you looking for' question)",
+          await bot.got_interests(fields, ctx) == bot.ENGLISH and "5/5" in fields.message.last_reply()
+          and "English level" in fields.message.last_reply())
+    check("step 5 recorded", (await setup_progress(USER))[:2] == (5, "english"))
+    english = make_update("good (IELTS 6+)")
+    state = await bot.got_english(english, ctx)
     check("no channels yet -> setup asks for channels as the last step",
-          state == bot.CHANNELS and "Last step" in goals.message.last_reply())
+          state == bot.CHANNELS and "Last step" in english.message.last_reply())
+    check("...step 'channels' recorded, not finished yet", (await setup_progress(USER)) == (6, "channels", None))
     nothing = make_update("I don't know")
     check("...an answer without a channel -> asked again", await bot.got_setup_channels(nothing, ctx) == bot.CHANNELS
           and "at least one channel" in nothing.message.last_reply())
@@ -111,30 +135,38 @@ async def test_start_flow() -> None:
     state = await bot.got_setup_channels(channel_answer, ctx)
     check("a channel -> added, 'All set', conversation ends", state == ConversationHandler.END
           and "All set" in channel_answer.message.last_reply() and await db.get_user_channels(USER) == ["@SetupChan"])
-    redo = make_update("ML research and international programs")
-    ctx.user_data["profile"] = (await db.get_user_profile(USER)).model_dump(
-        exclude={"goals", "max_application_fee", "no_fee_preferred"})  # the answers of a second /start run
-    check("redoing /start with channels already set -> no channel question",
-          await bot.got_goals(redo, ctx) == ConversationHandler.END and "All set" in redo.message.last_reply())
-    await db.remove_channel(USER, "@SetupChan")  # (later tests start without channels)
+    check("...setup recorded as finished", (await setup_progress(USER))[2] is not None)
 
     profile = await db.get_user_profile(USER)
-    check("profile stored", profile is not None)
     check("answers mapped correctly",
           profile.education_level == "gap_year" and profile.fields_of_interest == ["ML", "NLP", "entrepreneurship"]
           and profile.location == "Uzbekistan" and profile.age == 19)
-    check("skills and languages stored as lists",
-          profile.skills == ["Python", "ML engineering"] and profile.languages == ["Uzbek", "Russian", "English (IELTS 7)"])
-    check("'skip' -> empty skills", bot._split_list("skip") == [] and bot._split_list(" - ") == [])
+    check("English level stored", profile.languages == ["English: good (IELTS 6+)"])
+    check("no skills / goals asked: empty", profile.skills == [] and profile.goals == "")
+    check("'skip' -> empty list", bot._split_list("skip") == [] and bot._split_list(" - ") == [])
 
-    # Editing an answer later updates the stored profile (e.g. Telegram turned "8)" into an emoji).
-    edit = make_edit(answer_ids["got_languages"], "Uzbek, Russian, English (IELTS 8.0)")
-    await bot.edited_answer(edit, ctx)
+    # redo /start: things told in chat (skills, goals, other languages) are kept
+    await db.store_user_profile(USER, profile.model_copy(update={"skills": ["Python"], "goals": "study abroad",
+                                                                 "languages": ["English: good (IELTS 6+)", "Russian"]}))
+    ctx.user_data["profile"] = {"education_level": "undergraduate", "location": "Uzbekistan", "age": 20,
+                                "fields_of_interest": ["CS"]}
+    redo = make_update("fluent (IELTS 7+)")
+    check("redoing /start with channels already set -> no channel question",
+          await bot.got_english(redo, ctx) == ConversationHandler.END and "All set" in redo.message.last_reply())
     profile = await db.get_user_profile(USER)
-    check("edited languages answer -> profile updated",
-          profile.languages == ["Uzbek", "Russian", "English (IELTS 8.0)"])
-    check("...and confirmed", edit.edited_message.last_reply() == "Updated ✓ Languages: Uzbek, Russian, English (IELTS 8.0)")
-    bad = make_edit(answer_ids["got_location"], "")  # empty edit text -> ignored
+    check("...skills, goals and other languages kept",
+          profile.skills == ["Python"]
+          and profile.goals == "study abroad" and profile.languages == ["English: fluent (IELTS 7+)", "Russian"])
+    await db.store_user_profile(USER, profile.model_copy(update={"education_level": "gap_year", "age": 19}))
+    await db.remove_channel(USER, "@SetupChan")  # (later tests start without channels)
+
+    # Editing an answer later updates the stored profile
+    edit = make_edit(answer_ids["location"], "Kazakhstan")
+    await bot.edited_answer(edit, ctx)
+    check("edited country answer -> profile updated", (await db.get_user_profile(USER)).location == "Kazakhstan")
+    check("...and confirmed", edit.edited_message.last_reply() == "Updated ✓ Location: Kazakhstan")
+    await bot.edited_answer(make_edit(answer_ids["location"], "Uzbekistan"), ctx)
+    bad = make_edit(answer_ids["location"], "")  # empty edit text -> ignored
     await bot.edited_answer(bad, ctx)
     check("edit without text -> ignored", bad.edited_message.reply_text.await_count == 0)
     edit_age = make_edit(next(m for m, f in ctx.user_data["answer_msgs"].items() if f == "age"), "nineteen")
@@ -153,6 +185,12 @@ async def test_start_flow() -> None:
     check("edit during /start -> in-progress answer updated",
           ctx2.user_data["profile"]["education_level"] == "undergraduate"
           and (await db.get_user_profile(USER)).education_level == "gap_year")
+    check("middle school is a no-degree, not-enrolled level for the filters",
+          "middle_school" in __import__("matcher").NO_DEGREE_LEVELS and bot._parse_education("middle school") == "middle_school")
+    # restore the profile later tests expect (skills/languages as before)
+    await db.store_user_profile(USER, (await db.get_user_profile(USER)).model_copy(update={
+        "skills": ["Python", "ML engineering"], "languages": ["Uzbek", "Russian", "English (IELTS 7)"],
+        "goals": "ML research and international programs"}))
 
 
 async def test_update_profile_modes() -> None:
@@ -1172,19 +1210,26 @@ async def test_backfill() -> None:
         check("backfill passes each post's own date (year-less dates resolve from it)",
               post_dates and all(isinstance(d, date) and d <= date.today() for d in post_dates)
               and min(post_dates) < date.today())
-        check("no summary message; notifications for scores >= 60, oldest first",
-              events == [("notify", 102), ("notify", 105)])
-        args = notify.await_args_list[0].args
-        check("notification has the live format's arguments (original text, bot entities, channel, id)",
-              args[0] is fake_bot and args[1] == USER and args[2] == "ML Internship. Apply: Havola"
-              and args[3][0].type == MessageEntity.TEXT_LINK and args[4:6] == ("@EduGrandsUz", 102))
+        summaries = [t for kind, t in events if kind == "summary"]
+        check("ONE summary message instead of a notification per post (no per-post notifications)",
+              len(summaries) == 1 and notify.await_count == 0)
+        check("...it lists the posts that fit (scores >= 60) with #IDs, not the one that doesn't",
+              f"#{opp_ids['AI Olympiad']}" in summaries[0] and f"#{opp_ids['ML Internship']}" in summaries[0]
+              and f"#{opp_ids['Nursing scholarship']}" not in summaries[0] and "@EduGrandsUz" in summaries[0])
+        sent = fake_bot.send_message.await_args.kwargs
+        check("...#ID buttons under it, best first; sent to the user",
+              sent["chat_id"] == int(USER) and [b.callback_data for row in sent["reply_markup"].inline_keyboard
+                                                for b in row] == [f"details:{opp_ids['AI Olympiad']}",
+                                                                  f"details:{opp_ids['ML Internship']}"])
+        check("...and it goes into the chat memory (so 'show me the rest' has context)",
+              (await db.get_recent_chat(USER))[-1]["text"].startswith("From @EduGrandsUz, these fit you:"))
         check("returns the counts", counts == {"scanned": 3, "matched": 2, "already_seen": 0, "failed": 0})
         check("scan registered as running while it works, cleared after",
               scanning_flags and all(scanning_flags) and not bot.tools.ACTIVE_SCANS)
 
         events.clear()
         counts = await monitor.backfill_channel(FakeClient(posts), "@EduGrandsUz", USER, fake_bot, days=3)
-        check("days=3 -> only the 1-day-old post; already seen -> nothing sent",
+        check("days=3 -> only the 1-day-old post; already seen -> no message at all",
               events == [] and counts == {"scanned": 1, "matched": 0, "already_seen": 1, "failed": 0})
 
         check("backfill notifications recorded with source 'backfill'",
@@ -1193,8 +1238,9 @@ async def test_backfill() -> None:
         events.clear()
         scores["Nursing scholarship"] = 80  # e.g. the user improved their profile, then re-added the channel
         counts = await monitor.backfill_channel(FakeClient(posts), "@EduGrandsUz", USER, fake_bot)
-        check("re-scan: post that scored 40 before and now 80 -> notified; others not repeated",
-              events == [("notify", 103)] and counts["already_seen"] == 2)
+        check("re-scan: post that scored 40 before and now 80 -> in a new summary; others not repeated",
+              len(events) == 1 and f"#{opp_ids['Nursing scholarship']}" in events[0][1]
+              and f"#{opp_ids['AI Olympiad']}" not in events[0][1] and counts["already_seen"] == 2)
 
         events.clear()
         pipeline.reset_mock()
@@ -1950,8 +1996,8 @@ async def test_invite_delete_stats() -> None:
     state = await bot.start(update, ctx)
     reply = update.message.last_reply()
     check("invite link (/start tryme) -> let in, profile questions start", state == bot.EDUCATION
-          and newcomer in ctx.application.bot_data["allowed_users"] and "1/7" in reply)
-    check("the welcome message mentions /deletemydata", "/deletemydata" in reply)
+          and newcomer in ctx.application.bot_data["allowed_users"] and "1/5" in reply)
+    check("the welcome no longer mentions /deletemydata (owner's choice); /help still does", "/deletemydata" not in reply)
     check("joining is remembered (kept after a restart / a new code)", newcomer in await db.invited_user_ids())
     check("no allowlist and no invite code -> open bot as before",
           bot._allowed(make_update("hi"), ctx_with(None, allowed=set())))
@@ -2045,9 +2091,17 @@ async def test_channel_onboarding() -> None:
     await db.remove_channel(uid, "@FwdChan")
     ctx.bot.get_chat.side_effect = lambda name: SimpleNamespace(type="channel", username=name.lstrip("@"))
     several = make_update("@ChanOne @ChanTwo t.me/ChanThree")
+    setup_monitor = SimpleNamespace(watch=AsyncMock(return_value=True), backfill=AsyncMock(return_value={}))
+    ctx.application.bot_data["monitor"] = setup_monitor
     await bot.got_setup_channels(several, ctx)
+    await asyncio.gather(*ctx.tasks)
     check("several channels in one message -> all added",
           {"@ChanOne", "@ChanTwo", "@ChanThree"} <= set(await db.get_user_channels(uid)))
+    check("...ONE scan for all of them (one summary), and the reply says it's coming",
+          setup_monitor.backfill.await_count == 1
+          and setup_monitor.backfill.await_args.args[0] == ["@ChanOne", "@ChanTwo", "@ChanThree"]
+          and "🔍 Checking your channels for posts that fit you…" in several.message.last_reply()
+          and "2 weeks" not in several.message.last_reply())
     for c in ("@ChanOne", "@ChanTwo", "@ChanThree"):
         await db.remove_channel(uid, c)
 
@@ -2801,8 +2855,26 @@ async def test_dashboard() -> None:
     check("...read-only: POST refused, unknown paths 404, odd days fall back to 30",
           (await get("/", method="POST")).startswith(b"HTTP/1.1 405") and (await get("/x")).startswith(b"HTTP/1.1 404")
           and json.loads((await get("/api/data?days=5")).split(b"\r\n\r\n", 1)[1])["days"] == 30)
+    acc_page, acc = await get("/accuracy"), await get("/api/accuracy?days=30")
+    acc_body = json.loads(acc.split(b"\r\n\r\n", 1)[1])
+    check("Accuracy page + JSON: feature tables and case groups, localhost only",
+          acc_page.startswith(b"HTTP/1.1 200") and b"Sift accuracy" in acc_page and acc_body["days"] == 30
+          and acc_body["features"] and {g["key"] for g in acc_body["groups"]} >= {"good", "wrong_field"}
+          and sum(acc_body["labels"].values()) == acc_body["total"]
+          and (await get("/api/accuracy", host="evil.example")).startswith(b"HTTP/1.1 403"))
     with patch.dict(os.environ, {"DASHBOARD_PORT": "0"}):
         check("DASHBOARD_PORT=0 -> no server", await dashboard.start() is None)
+
+    import export_dataset
+    dataset = await export_dataset.build_dataset(30)
+    check("accuracy dataset: one row per notification, labelled from what the user did, no ids",
+          len(dataset) == k["notified"] and {r["label"] for r in dataset} <= set(export_dataset.LABELS)
+          and sum(r["label"] == "good" for r in dataset) == k["saved"] + k["applied"]
+          and str(USER_ID) not in json.dumps(dataset, default=str) and all(isinstance(r["user"], int) for r in dataset))
+    check("funding read in code (en/uz/ru)", analytics.funding_kind({"benefits": '["fully funded"]'}) == "fully funded"
+          and analytics.funding_kind({"summary": "tuition $6,000"}) == "paid"
+          and analytics.funding_kind({"summary": "qisman grant"}) == "partly funded"
+          and analytics.funding_kind({}) == "not stated")
 
     line = await analytics.daily_line(date.today())
     check("daily line: notifications -> saved / dismissed / no reaction, 7-day save rate, AI calls",
@@ -2842,6 +2914,61 @@ async def test_dashboard() -> None:
         off.effective_user, off.effective_chat = SimpleNamespace(id=owner), group
         await bot.statshere_cmd(off, make_context(args=["off"]))
     check("/statshere off -> stopped", await db.get_setting("stats_chat") is None)
+
+
+async def test_scan_summary() -> None:
+    print("\n37. A channel scan sends one summary: the best 5, soonest deadline first")
+    def unit(i, score, days_left=None, unclear=False):
+        deadline = (date.today() + timedelta(days=days_left)).isoformat() if days_left is not None else None
+        return {"opportunity_id": i, "opportunity": {"title": f"Program {i}", "is_opportunity": True,
+                                                    "deadline_parsed": deadline, "deadline_raw": deadline},
+                "match": {"passed_hard_filters": True, "fit_score": score,
+                          "eligibility": "unclear" if unclear else "eligible", "eligibility_reason": "age"}}
+    units = [unit(1, 65, 30), unit(2, 95, 40), unit(3, 70, 5), unit(4, 90, 12), unit(5, 85, 20),
+             unit(6, 60, 2), unit(7, 80, 60), unit(8, 75, 9, unclear=True)]
+    text, ids, note = bot.scan_summary(["@EduGrandsUz", "@rue"], units)
+    check("8 matches -> the best 5 by fit, shown soonest deadline first",
+          ids == [8, 4, 5, 2, 7] and text.startswith("From your channels, the best 5 of 8 that fit you:")
+          and "2 weeks" not in text)
+    check("...the others are counted, and named in the chat memory for 'show me the rest'",
+          "3 more fit you too" in text and all(f"#{i} " in note for i in (1, 3, 6)) and "#2 " not in note)
+    check("...unclear eligibility is flagged",  "check eligibility first" in text)
+    mixed = [dict(u, scan_channel="@rue" if u["opportunity_id"] % 2 else "@EduGrandsUz") for u in units]
+    text, _, _ = bot.scan_summary(["@EduGrandsUz", "@rue"], mixed)
+    check("several channels -> each item says where it's from", "(9 days left) · check eligibility first · @EduGrandsUz" in text
+          and "· @rue" in text)
+    text, ids, note = bot.scan_summary(["@rue"], units[:2])
+    check("2 matches -> both, no 'more' line", ids == [1, 2] and text.startswith("From @rue, these fit you:")
+          and "more fit" not in text and "· @" not in text
+          and note == "")
+
+    running = {"now": 0, "max": 0}
+
+    async def slow_pipeline(text, channel, user_id, post_date=None):
+        running["now"] += 1
+        running["max"] = max(running["max"], running["now"])
+        await asyncio.sleep(0.03)
+        running["now"] -= 1
+        return {"opportunity_id": 1, "opportunity": {"title": text},
+                "match": {"passed_hard_filters": True, "relevance_score": 10, "fit_score": 10}}
+    posts = [tg_post(300 + i, 0.5, f"Post {i}") for i in range(6)]
+    with patch("monitor.process_post", AsyncMock(side_effect=slow_pipeline)), patch("monitor.BACKFILL_DELAY", 0):
+        counts = await monitor.backfill_channel(FakeClient(posts), "@ParallelChan", USER, AsyncMock())
+    check(f"a scan reads {monitor.BACKFILL_PARALLEL} posts at a time, never more (max {running['max']})",
+          running["max"] == monitor.BACKFILL_PARALLEL and counts["scanned"] == 6)
+
+    uid = str(USER_ID)
+    opp = await db.store_opportunity(OpportunityData(
+        title="Scan release test", type="program", deadline_raw=None, eligibility_requirements=None,
+        eligible_countries=[], education_level=[], eligible_fields=[], benefits=[], funding_details=None,
+        country="", apply_url=None, application_fee=None, summary="x", is_opportunity=True,
+        original_language="en"), "scan release test raw", "@rue")
+    await db.claim_notification(opp, uid, None, "backfill", "@rue", 1)
+    from telegram.error import NetworkError
+    broken = SimpleNamespace(send_message=AsyncMock(side_effect=NetworkError("down")))
+    sent = await bot.send_scan_summary(broken, uid, ["@rue"], [(None, unit(opp, 80, 10))])
+    check("summary not delivered -> its matches are released (can be sent later)",
+          not sent and await db.claim_notification(opp, uid, None, "backfill", "@rue", 1))
 
 
 async def test_debounce() -> None:
@@ -2913,6 +3040,7 @@ async def main() -> None:
     await test_debounce()
     await test_old_list_post_resplit()
     await test_dashboard()
+    await test_scan_summary()
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
 

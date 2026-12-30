@@ -211,8 +211,8 @@ _ENROLLMENT_PROOF = (
 )
 
 
-NOT_ENROLLED_LEVELS = {"high_school", "gap_year", "working"}
-NO_DEGREE_LEVELS = {"high_school", "gap_year"}  # can't hold a completed university degree yet
+NOT_ENROLLED_LEVELS = {"middle_school", "high_school", "gap_year", "working"}
+NO_DEGREE_LEVELS = {"middle_school", "high_school", "gap_year"}  # can't hold a completed university degree yet
 # A COMPLETED degree (or a degree-level programme) is required: unlike "for university students",
 # no official page will turn that into "gap-year students welcome".
 _DEGREE_REQUIRED = re.compile(
@@ -290,9 +290,10 @@ fit_score (0-100), IGNORING eligibility:
 - 50-79: partial match, or clearly useful for their goals but not central.
 - 0-49: a different field or little value for their goals.
 Weigh: fields_of_interest and skills (related fields count, e.g. robotics or software engineering for \
-someone into ML/CS); how much it serves their goals; cost (no_fee_preferred, max_application_fee; \
-whether travel is funded if it is offline).
-Empty profile lists (skills, languages) mean "not provided", NOT "none": don't penalise them for it.
+someone into ML/CS, biomedical research or public health for medicine); how much it serves their goals; \
+cost (no_fee_preferred, max_application_fee; whether travel is funded if it is offline).
+Empty profile lists (skills, languages) and empty goals mean "not provided", NOT "none": don't \
+penalise them for it.
 
 eligibility: can THIS person apply, judged from the opportunity data against their age, \
 education_level, location and languages:

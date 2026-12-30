@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sift accuracy</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --text: #1b1f24; --muted: #66707c; --line: #e3e6ea; --accent: #3366cc;
+  --good: #3aa676; --field: #d9534f; --elig: #c77700; --cost: #8e5bd1; --seen: #5b8fc7; --dis: #b0646a; --none: #c4c9d0;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14171b; --card: #1d2126; --text: #e8eaed; --muted: #9aa3ad; --line: #2e343b; --none: #4a5058;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; justify-content: space-between; }
+h1 { font-size: 22px; margin: 0; } h1 a { font-size: 14px; font-weight: 500; margin-left: 10px; color: var(--accent); }
+h2 { font-size: 16px; margin: 0 0 4px; } h3 { font-size: 14px; margin: 14px 0 6px; }
+.hint { color: var(--muted); font-size: 12.5px; margin: 0 0 12px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; min-width: 0; }
+.days button, .tabs button { border: 1px solid var(--line); background: var(--card); color: var(--text); padding: 5px 12px; border-radius: 6px; cursor: pointer; margin: 0 4px 6px 0; }
+.days button.on, .tabs button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.labels { display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0; }
+.labels .card { margin: 0; padding: 10px 14px; min-width: 120px; }
+.labels .v { font-size: 22px; font-weight: 650; } .labels .l { color: var(--muted); font-size: 12px; }
+.grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--muted); font-weight: 600; }
+.mix { display: flex; height: 10px; width: 110px; border-radius: 3px; overflow: hidden; background: var(--none); }
+.mix span { display: block; height: 100%; }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12.5px; color: var(--muted); margin-bottom: 10px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.case { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+.case .top { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+.case .who { color: var(--muted); font-size: 12.5px; }
+.case .title { font-weight: 600; }
+.case .row { margin-top: 4px; font-size: 13px; }
+.case .row b { color: var(--muted); font-weight: 600; }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; color: #fff; }
+input[type=search] { width: 100%; max-width: 360px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--text); margin-bottom: 10px; }
+#error { display: none; color: var(--field); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Sift accuracy <a href="/">← Stats</a></h1><div class="hint" id="generated">loading…</div></div>
+    <div class="days" id="days"></div>
+  </header>
+  <p id="error"></p>
+  <p class="hint">Every notification, labelled by what the person did with it. Private: profiles and posts stay between
+    the server and this browser. Share only what you choose (copy a case, or a screenshot).</p>
+  <div class="labels" id="labels"></div>
+
+  <section class="card">
+    <h2>What separates saves from dismissals</h2>
+    <p class="hint">"saved %" = saved or applied, among the notifications that got a reaction (no reaction is left out:
+      bots can't see reading). A feature that matters shows very different saved % across its values.</p>
+    <div class="legend" id="legend"></div>
+    <div class="grid" id="features"></div>
+  </section>
+
+  <section class="card">
+    <h2>Cases: where the bot was wrong (and right)</h2>
+    <p class="hint">Error analysis: read what the person is, what the post was, and why the bot sent it. Patterns here
+      become fixes to the scoring.</p>
+    <div class="tabs" id="tabs"></div>
+    <input type="search" id="q" placeholder="filter: a word in the title, fields, channel…">
+    <div id="cases"></div>
+  </section>
+</main>
+<script>
+const LABELS = ["good", "wrong_field", "wrong_eligibility", "too_expensive", "already_seen", "dismissed", "no_reaction"];
+const NAMES = {good: "saved / applied", wrong_field: "not my field", wrong_eligibility: "not eligible",
+               too_expensive: "too expensive", already_seen: "seen it already", dismissed: "dismissed (no reason)",
+               no_reaction: "no reaction"};
+const VAR = {good: "--good", wrong_field: "--field", wrong_eligibility: "--elig", too_expensive: "--cost",
+             already_seen: "--seen", dismissed: "--dis", no_reaction: "--none"};
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+let days = 90, data = null, group = "high_fit_wrong_field";
+try { days = +localStorage.getItem("acc_days") || 90; group = localStorage.getItem("acc_group") || group; } catch (e) {}
+
+function mix(labels, n) {
+  return `<div class="mix">${LABELS.map(l => labels[l] ? `<span style="width:${100 * labels[l] / n}%;background:${css(VAR[l])}"></span>` : "").join("")}</div>`;
+}
+
+function renderCases() {
+  const g = data.groups.find(x => x.key === group) || data.groups[0];
+  const q = document.getElementById("q").value.trim().toLowerCase();
+  const cases = g.cases.filter(c => !q || JSON.stringify(c).toLowerCase().includes(q));
+  document.getElementById("tabs").innerHTML = data.groups.map(x =>
+    `<button class="${x.key === g.key ? "on" : ""}" onclick="pickGroup('${x.key}')">${esc(x.title)} (${x.cases.length})</button>`).join("");
+  document.getElementById("cases").innerHTML = cases.length ? cases.map(c => `
+    <div class="case">
+      <div class="top"><span class="title">#${c.opportunity} ${esc(c.title)}</span>
+        <span class="pill" style="background:${css(VAR[c.label])}">${esc(NAMES[c.label])}</span></div>
+      <div class="who">user ${c.user} · ${esc(c.education)} · ${esc(c.age)} · ${esc(c.country)} · English ${esc(c.english)} · fields: ${esc(c.fields)}</div>
+      <div class="row"><b>post:</b> ${esc(c.type)} · ${esc(c.funding)} · ${esc(c.channel)} · for ${esc(c.post_education || "-")} · fields ${esc(c.post_fields || "-")}${c.days_left_when_sent != null ? ` · ${c.days_left_when_sent} days left when sent` : ""}</div>
+      <div class="row"><b>rules:</b> ${esc(c.requirements || "-")}</div>
+      <div class="row"><b>bot:</b> fit ${c.fit_score ?? "-"} · ${esc(c.eligibility || "-")}${c.eligibility_from_page ? " (checked on the official page)" : ""} — ${esc(c.eligibility_reason || "")}</div>
+      <div class="row"><b>why it fit:</b> ${esc(c.why_fit || "-")}</div>
+      <div class="row"><b>sent:</b> ${esc(c.notified_on)} via ${esc(c.source)}</div>
+    </div>`).join("") : `<p class="hint">No cases here${q ? " for this filter" : ""}.</p>`;
+}
+
+function render() {
+  document.getElementById("generated").textContent = `last ${data.days} days · ${data.total} notifications`;
+  document.getElementById("labels").innerHTML = LABELS.map(l =>
+    `<div class="card"><div class="v" style="color:${css(VAR[l])}">${data.labels[l]}</div><div class="l">${NAMES[l]}</div></div>`).join("");
+  document.getElementById("legend").innerHTML = LABELS.map(l => `<span><i style="background:${css(VAR[l])}"></i>${NAMES[l]}</span>`).join("");
+  document.getElementById("features").innerHTML = data.features.map(f => `
+    <div><h3>${esc(f.name)}</h3><div class="scroll"><table>
+      <tr><th>value</th><th>sent</th><th>reacted</th><th>saved</th><th>saved %</th><th>mix</th></tr>
+      ${f.rows.map(r => `<tr><td>${esc(r.value)}</td><td>${r.n}</td><td>${r.reacted}</td><td>${r.good}</td>
+        <td>${r.good_share == null ? "-" : Math.round(r.good_share * 100) + "%"}</td><td>${mix(r.labels, r.n)}</td></tr>`).join("")}
+    </table></div></div>`).join("");
+  renderCases();
+}
+
+async function load() {
+  document.getElementById("days").innerHTML = [30, 90].map(n =>
+    `<button class="${n === days ? "on" : ""}" onclick="pickDays(${n})">${n} days</button>`).join("");
+  try {
+    const res = await fetch(`/api/accuracy?days=${days}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    data = await res.json();
+    document.getElementById("error").style.display = "none";
+    render();
+  } catch (e) {
+    const el = document.getElementById("error");
+    el.textContent = "Couldn't load the data (" + e.message + "). Is the bot running and the tunnel open?";
+    el.style.display = "block";
+  }
+}
+function pickDays(n) { days = n; try { localStorage.setItem("acc_days", n); } catch (e) {} load(); }
+function pickGroup(k) { group = k; try { localStorage.setItem("acc_group", k); } catch (e) {} renderCases(); }
+document.getElementById("q").addEventListener("input", () => data && renderCases());
+load();
+</script>
+</body>
+</html>

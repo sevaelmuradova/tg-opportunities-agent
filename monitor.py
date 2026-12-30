@@ -22,7 +22,7 @@ from telethon.tl.functions.channels import JoinChannelRequest
 import db
 import gemini
 import tools
-from bot import send_notification  # bot.py never imports monitor.py, so no import cycle
+from bot import send_notification, send_scan_summary  # bot.py never imports monitor.py, so no import cycle
 from duplicates import notified_twin
 import learning
 import pause
@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 BACKFILL_LIMIT = 100       # max posts fetched when a user adds a channel
 SCAN_DAYS = 14             # ...going back this many days (older posts' deadlines have mostly passed)
 BACKFILL_DELAY = 0.5       # seconds between pipeline calls, to go easy on Gemini's free tier
+BACKFILL_PARALLEL = 2      # posts of one scan processed at the same time (= GEMINI_BACKGROUND_CONCURRENCY)
 BACKFILL_CONCURRENCY = 1   # channel scans run one at a time (a queue): 30 users adding channels at once
                            # would otherwise all hit Gemini together
 BACKFILL_DAYS = 30         # catch-up after downtime looks back at most this far
@@ -169,27 +170,43 @@ async def is_repost(result: dict, user_id: str) -> bool:
 
 
 async def backfill_channel(client, channel: str, user_id: str, bot, days: int = SCAN_DAYS, threshold: int = 60) -> dict:
-    """Fetch posts from the last `days` days and run each through the pipeline.
+    """Scan one channel the user just added (see backfill_channels)."""
+    return await backfill_channels(client, [channel], user_id, bot, days, threshold)
 
-    Silent for the user apart from the results: sends a notification (same format as live ones) for
-    every post scoring >= threshold that the user hasn't seen before. Progress goes to the log only.
+
+async def backfill_channels(client, channels: list[str], user_id: str, bot, days: int = SCAN_DAYS,
+                            threshold: int = 60) -> dict:
+    """Fetch each channel's posts from the last `days` days and run them through the pipeline, then send
+    ONE summary of what fits (bot.send_scan_summary: the best SCAN_SUMMARY_MAX, soonest deadline first,
+    #ID buttons). Before 2026-12-30 every match was its own notification: 86% of all notifications came
+    from these scans, up to 43 in a new user's first hour, and the people who got the most never reacted.
+    Setup scans all its channels together (one summary); a channel added later gets its own.
+    Every match is claimed as notified (never re-sent; the weekly digest lists the undecided ones).
     While it runs, (user_id, channel) is in tools.ACTIVE_SCANS so chat can say "still scanning".
-    Returns the counts.
-    """
+    Returns the counts."""
+    totals = {"scanned": 0, "matched": 0, "already_seen": 0, "failed": 0}
     if await db.get_user_profile(user_id) is None:
-        logger.info("Backfill %s skipped for user %s: no profile yet", channel, user_id)
-        return {"scanned": 0, "matched": 0, "already_seen": 0, "failed": 0}
-    key = (user_id, channel.lower())
-    tools.ACTIVE_SCANS.add(key)  # also while waiting in the queue: chat says "still scanning"
+        logger.info("Backfill %s skipped for user %s: no profile yet", ", ".join(channels), user_id)
+        return totals
+    keys = [(user_id, c.lower()) for c in channels]
+    tools.ACTIVE_SCANS.update(keys)  # also while waiting in the queue: chat says "still scanning"
+    found = []
     try:
-        async with _scan_slot(), gemini.in_background():
-            return await _backfill(client, channel, user_id, bot, days, threshold)
+        for channel in channels:
+            async with _scan_slot(), gemini.in_background():  # one channel at a time, other users interleave
+                counts = await _backfill(client, channel, user_id, days, threshold)
+            found += counts.pop("found", [])
+            for k in totals:
+                totals[k] += counts.get(k, 0)
     finally:
-        tools.ACTIVE_SCANS.discard(key)
+        tools.ACTIVE_SCANS.difference_update(keys)
+    if found:
+        await send_scan_summary(bot, user_id, channels, found)
+    return totals
 
 
-async def _backfill(client, channel: str, user_id: str, bot, days: int, threshold: int) -> dict:
-
+async def _backfill(client, channel: str, user_id: str, days: int, threshold: int) -> dict:
+    """One channel: the posts that fit, claimed as notified, in "found" as (message, result)."""
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(days=days)
     posts = []
@@ -198,49 +215,51 @@ async def _backfill(client, channel: str, user_id: str, bot, days: int, threshol
             break  # newest first: everything after this one is older too
         if message.message:  # skip media-only (and service) posts, like the live monitor
             posts.append(message)
-    posts.reverse()  # oldest first, so notifications arrive in posting order
+    posts.reverse()  # oldest first
 
-    matches, already_seen, failed = [], 0, 0
     user_threshold = await learning.threshold_for(user_id, threshold)
-    for i, message in enumerate(posts):
-        if i:
-            await asyncio.sleep(BACKFILL_DELAY)
-        llm_text = expand_links(message.message, message.entities, message.reply_markup)
-        try:
-            # the post's own date: "24 ноября" in a 3-week-old post means this year's, possibly past, date
-            result = await process_post(llm_text, channel, user_id, post_date=message.date.date())
-        except Exception:  # Gemini down, bad output, ... -> skip this post, keep going
-            logger.exception("Backfill: pipeline failed for %s/%s (user %s)", channel, message.id, user_id)
-            failed += 1
-            continue
-        for unit in units_of(result):  # a list post: each listed opportunity on its own
-            if not (should_notify(unit["match"], user_threshold) or unit.get("extends_saved")):
-                continue  # (no bandit picks in a backfill: 30 days of borderline posts at once would be noise)
-            if await is_repost(unit, user_id):
-                already_seen += 1
-                continue
-            if await pause.hold_if_paused(unit, user_id, "backfill", channel, message.id):
-                continue  # listed when the user resumes
-            if not await db.claim_notification(unit["opportunity_id"], user_id, unit.get("match_result_id"),
-                                               "backfill", channel, message.id):
-                already_seen += 1  # notified before (earlier backfill, live post, or a repost)
-                continue
-            matches.append((message, unit))
+    slots = asyncio.Semaphore(BACKFILL_PARALLEL)
+    counts = {"already_seen": 0, "failed": 0}
+
+    async def one(i: int, message) -> list:
+        async with slots:
+            if i:
+                await asyncio.sleep(BACKFILL_DELAY)
+            llm_text = expand_links(message.message, message.entities, message.reply_markup)
+            try:
+                # the post's own date: "24 ноября" in a 3-week-old post means this year's, possibly past, date
+                result = await process_post(llm_text, channel, user_id, post_date=message.date.date())
+            except Exception:  # Gemini down, bad output, ... -> skip this post, keep going
+                logger.exception("Backfill: pipeline failed for %s/%s (user %s)", channel, message.id, user_id)
+                counts["failed"] += 1
+                return []
+            fits = []
+            for unit in units_of(result):  # a list post: each listed opportunity on its own
+                if not (should_notify(unit["match"], user_threshold) or unit.get("extends_saved")):
+                    continue  # (no bandit picks in a backfill: 2 weeks of borderline posts at once would be noise)
+                if await is_repost(unit, user_id):
+                    counts["already_seen"] += 1
+                    continue
+                if await pause.hold_if_paused(unit, user_id, "backfill", channel, message.id):
+                    continue  # listed when the user resumes
+                if not await db.claim_notification(unit["opportunity_id"], user_id, unit.get("match_result_id"),
+                                                   "backfill", channel, message.id):
+                    counts["already_seen"] += 1  # notified before (earlier backfill, live post, or a repost)
+                    continue
+                fits.append((message, {**unit, "scan_channel": channel}))
+            return fits
+
+    # BACKFILL_PARALLEL posts at a time (seen: one busy channel took 4 minutes one by one); the whole scan
+    # is inside gemini.in_background(), whose own cap keeps chat replies from queueing behind it.
+    matches = [m for fits in await asyncio.gather(*(one(i, m) for i, m in enumerate(posts))) for m in fits]
+    already_seen, failed = counts["already_seen"], counts["failed"]
 
     if posts:
         await db.mark_seen(channel, max(m.id for m in posts))
-    posts_sent: set[int] = set()
-    for message, result in matches:
-        try:
-            await send_notification(bot, user_id, message.message, to_bot_entities(message.entities),
-                                    channel, message.id, {**result, "post_already_sent": message.id in posts_sent})
-            posts_sent.add(message.id)
-        except Exception:  # not delivered -> un-claim, so a later rescore can send it
-            logger.exception("Backfill: notification failed for %s/%s (user %s)", channel, message.id, user_id)
-            await db.release_notification(result["opportunity_id"], user_id)
     logger.info("Backfill %s for user %s: scanned %s, %s matched, %d already seen, %d failed",
                 channel, user_id, _count(len(posts), "post", "posts"), len(matches), already_seen, failed)
-    return {"scanned": len(posts), "matched": len(matches), "already_seen": already_seen, "failed": failed}
+    return {"scanned": len(posts), "matched": len(matches), "already_seen": already_seen, "failed": failed,
+            "found": matches}
 
 
 class ChannelMonitor:
@@ -334,9 +353,10 @@ class ChannelMonitor:
                             _count(len(posts), "post", "posts"))
         return done
 
-    async def backfill(self, channel_username: str, user_id: str, bot, days: int = SCAN_DAYS) -> dict:
-        """Scan the channel's recent posts for one user (called when they add the channel)."""
-        return await backfill_channel(self.client, channel_username, user_id, bot, days, self.threshold)
+    async def backfill(self, channels: str | list[str], user_id: str, bot, days: int = SCAN_DAYS) -> dict:
+        """Scan recent posts for one user when they add channels (several at once in setup: one summary)."""
+        channels = [channels] if isinstance(channels, str) else list(channels)
+        return await backfill_channels(self.client, channels, user_id, bot, days, self.threshold)
 
     async def fetch_post(self, channel_username: str, message_id: int) -> tuple[str, object] | None:
         """(text as the pipeline stores it, publish date) of one channel post, read with the monitor's

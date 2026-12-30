@@ -52,7 +52,7 @@ th { color: var(--muted); font-weight: 600; cursor: pointer; }
 <body>
 <main>
   <header>
-    <div><h1>Sift stats</h1><div class="hint" id="generated">loading…</div></div>
+    <div><h1>Sift stats <a href="/accuracy" style="font-size:14px;font-weight:500;margin-left:10px;color:var(--accent)">Accuracy →</a></h1><div class="hint" id="generated">loading…</div></div>
     <div class="days" id="days"></div>
   </header>
   <p id="error"></p>
@@ -63,6 +63,12 @@ th { color: var(--muted); font-weight: 600; cursor: pointer; }
     <h2>Funnel: where people leave</h2>
     <p class="hint">All time. Each step = users who reached it; red = lost since the step before.</p>
     <div id="funnel"></div>
+  </section>
+
+  <section class="card funnel">
+    <h2>Setup: where people stop</h2>
+    <p class="hint" id="setup-hint">Recorded since the new setup (31 Dec). The question each unfinished person was last asked.</p>
+    <div id="setup"></div>
   </section>
 
   <section class="card">
@@ -97,6 +103,8 @@ th { color: var(--muted); font-weight: 600; cursor: pointer; }
     <section class="card"><h2>By kind of post</h2><p class="hint">program / internship / competition …</p>
       <div class="scroll"><table id="t-type"></table></div></section>
   </div>
+  <section class="card"><h2>By funding</h2><p class="hint">Read in code from the post's benefits / funding / fee text. Do paid posts get ignored? (decides whether setup asks "only fully funded?")</p>
+    <div class="scroll"><table id="t-funding"></table></div></section>
   <section class="card"><h2>By source</h2><p class="hint">live = new post · backfill = channel scan / catch-up · bandit = a borderline post sent to learn</p>
     <div class="scroll"><table id="t-source"></table></div></section>
 
@@ -171,6 +179,14 @@ function render(d) {
       <div><b>${s.users}</b> ${lost > 0 ? `<span class="drop">−${lost}</span>` : ""}</div></div>`;
   }).join("");
 
+  const su = d.setup || {started: 0, finished: 0, stopped_at: []};
+  const suTop = Math.max(1, su.started);
+  document.getElementById("setup").innerHTML =
+    `<div class="row"><div>started</div><div class="bar-wrap"><div class="bar" style="width:100%"></div></div><div><b>${su.started}</b></div></div>
+     <div class="row"><div>finished (with a channel)</div><div class="bar-wrap"><div class="bar" style="width:${100 * su.finished / suTop}%;background:var(--saved)"></div></div><div><b>${su.finished}</b></div></div>` +
+    su.stopped_at.map(x => `<div class="row"><div>stopped at ${x.step}. ${esc(x.question)}</div><div class="bar-wrap"><div class="bar" style="width:${100 * x.users / suTop}%;background:var(--dismissed)"></div></div><div><b>${x.users}</b></div></div>`).join("")
+    + (su.started ? "" : `<p class="hint">No one has started the new setup yet.</p>`);
+
   const labels = d.daily.map(r => r.day.slice(5));
   const c = COLOR();
   chart("c-daily", {type: "bar", data: {labels, datasets: [
@@ -193,6 +209,7 @@ function render(d) {
   groupTable("t-elig", d.by_eligibility, "eligibility");
   groupTable("t-type", d.by_type, "kind");
   groupTable("t-source", d.by_source, "source");
+  groupTable("t-funding", d.by_funding || [], "funding");
 
   const uh = ["#", "joined", "stage", "channels", "notified", "mix", "saved %", ...OUT, "msgs", "AI calls", "dismiss reasons", "last active"];
   document.getElementById("t-users").innerHTML = `<tr>${uh.map(h => `<th>${h}</th>`).join("")}</tr>` + d.users.map(u => {

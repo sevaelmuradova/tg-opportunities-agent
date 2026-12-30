@@ -4,7 +4,8 @@ through an SSH tunnel:
 
     gcloud compute ssh <vm> -- -L 8080:localhost:8080      then open http://localhost:8080
 
-Routes: /  -> dashboard.html,  /api/data?days=N  -> analytics.dashboard_data(N) as JSON.
+Routes: /  -> dashboard.html,  /api/data?days=N  -> analytics.dashboard_data(N) as JSON,
+/accuracy -> accuracy.html,  /api/accuracy?days=N -> export_dataset.accuracy_data(N) (profiles + posts + verdicts).
 DASHBOARD_PORT (env, default 8080; 0 = off). Requests whose Host isn't localhost are refused (a web
 page elsewhere can't read it through DNS rebinding).
 """
@@ -20,6 +21,7 @@ import analytics
 logger = logging.getLogger(__name__)
 
 PAGE = Path(__file__).with_name("dashboard.html")
+ACCURACY_PAGE = Path(__file__).with_name("accuracy.html")
 ALLOWED_DAYS = (7, 14, 30, 90)
 LOCAL_HOSTS = ("localhost", "127.0.0.1")
 
@@ -52,6 +54,21 @@ async def handle_request(raw: bytes) -> bytes:
     url = urlsplit(target)
     if url.path == "/":
         return _response("200 OK", PAGE.read_bytes(), "text/html; charset=utf-8")
+    if url.path == "/accuracy":
+        return _response("200 OK", ACCURACY_PAGE.read_bytes(), "text/html; charset=utf-8")
+    if url.path == "/api/accuracy":
+        import export_dataset
+        try:
+            days = int(parse_qs(url.query).get("days", ["90"])[0])
+        except ValueError:
+            days = 90
+        days = days if days in ALLOWED_DAYS else 90
+        try:
+            data = await export_dataset.accuracy_data(days)
+        except Exception:
+            logger.exception("Accuracy data failed")
+            return _response("500 Internal Server Error", b'{"error": "see the bot log"}', "application/json")
+        return _response("200 OK", json.dumps(data, ensure_ascii=False, default=str).encode(), "application/json")
     if url.path == "/api/data":
         try:
             days = int(parse_qs(url.query).get("days", ["30"])[0])

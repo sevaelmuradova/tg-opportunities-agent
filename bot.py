@@ -35,11 +35,11 @@ from models import UserProfile
 
 logger = logging.getLogger(__name__)
 
-EDUCATION, INTERESTS, SKILLS, LANGUAGES, LOCATION, AGE, GOALS, CHANNELS = range(8)
+EDUCATION, LOCATION, AGE, INTERESTS, ENGLISH, CHANNELS = range(6)
 SKIP_WORDS = {"skip", "-", "none", "no", "yo'q", "нет"}
 EDUCATION_CHOICES = {
-    "high school": "high_school", "gap year": "gap_year", "undergraduate": "undergraduate",
-    "masters": "masters", "phd": "phd", "working": "working",
+    "middle school": "middle_school", "high school": "high_school", "gap year": "gap_year",
+    "undergraduate": "undergraduate", "masters": "masters", "phd": "phd", "working": "working",
 }
 CHANNEL_RE = re.compile(r"^\s*(?:@|(?:https?://)?t\.me/)([A-Za-z][A-Za-z0-9_]{3,31})/?\s*$")
 CHANNEL_MENTION_RE = re.compile(r"(?:^|[\s(])(?:@|(?:https?://)?t\.me/)([A-Za-z][A-Za-z0-9_]{3,31})\b")
@@ -193,7 +193,22 @@ def format_score(result: dict) -> str:
 # ---------------------------------------------------------------- /start: profile setup
 
 
-PRIVACY_NOTE = "You can delete all your data anytime with /deletemydata."
+SETUP_QUESTIONS = 5  # + the channels step
+
+
+async def _step(update: Update, number: int, name: str) -> None:
+    """Record the question this person was just asked (setup_progress: where do people stop?)."""
+    try:
+        await db.record_setup_step(_uid(update), number, name)
+    except Exception:  # tracking must never break setup
+        logger.exception("Couldn't record setup step %s", name)
+
+
+EDUCATION_KEYBOARD = [["middle school", "high school"], ["gap year", "undergraduate"], ["masters", "working"]]
+COUNTRY_KEYBOARD = [["Uzbekistan", "Other"]]
+ENGLISH_CHOICES = {"none": "English: none", "basic": "English: basic",
+                   "good (ielts 6+)": "English: good (IELTS 6+)", "fluent (ielts 7+)": "English: fluent (IELTS 7+)"}
+ENGLISH_KEYBOARD = [["none", "basic"], ["good (IELTS 6+)", "fluent (IELTS 7+)"]]
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -211,13 +226,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             f"(Or send your Telegram ID, {update.effective_user.id}, to the bot's owner.)")
         return ConversationHandler.END
     context.user_data["profile"] = {}
-    keyboard = [["high school", "gap year"], ["undergraduate", "masters"], ["phd", "working"]]
+    await _step(update, 1, "education")
     await update.message.reply_text(
         "Hi! I watch opportunity channels and send you the posts that fit you.\n\n"
-        f"{PRIVACY_NOTE}\n\n"
-        "Let's set up your profile (7 questions, /cancel to stop).\n\n"
-        "1/7 What's your education level?",
-        reply_markup=ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True),
+        f"Let's set up your profile: {SETUP_QUESTIONS} quick questions (/cancel to stop).\n\n"
+        f"1/{SETUP_QUESTIONS} What's your education level?",
+        reply_markup=ReplyKeyboardMarkup(EDUCATION_KEYBOARD, one_time_keyboard=True, resize_keyboard=True),
     )
     return EDUCATION
 
@@ -236,19 +250,25 @@ def _parse_education(text: str) -> str:
 
 def _parse_interests(text: str) -> list[str]:
     if not (items := _split_list(text)):
-        raise ValueError("Please list at least one field, e.g. ML, CS")
+        raise ValueError("Please list at least one field, e.g. medicine, CS, economics")
     return items
 
 
 def _parse_age(text: str) -> int:
     text = text.strip()
     if not text.isdigit() or not 10 <= int(text) <= 100:
-        raise ValueError("Please send your age as a number, e.g. 19")
+        raise ValueError("Please send your age as a number, e.g. 17")
     return int(text)
 
 
-# Each /start answer: profile field -> (label, parser). Used when answering AND when the user later
-# edits that answer message, so both always parse the same way. Parsers raise ValueError if invalid.
+def _parse_english(text: str) -> str:
+    answer = text.strip()
+    return ENGLISH_CHOICES.get(answer.lower(), f"English: {answer}")
+
+
+# Each /start answer typed as text: profile field -> (label, parser). Used when answering AND when the
+# user later edits that answer message, so both parse the same way. Parsers raise ValueError if invalid.
+# (skills, languages and goals: older /start runs, and edits of those answers.)
 PROFILE_ANSWERS = {
     "education_level": ("Education", _parse_education),
     "fields_of_interest": ("Interests", _parse_interests),
@@ -269,46 +289,22 @@ def _remember_answer(update: Update, context: ContextTypes.DEFAULT_TYPE, field: 
 async def got_education(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data["profile"]["education_level"] = _parse_education(update.message.text)
     _remember_answer(update, context, "education_level")
+    await _step(update, 2, "country")
     await update.message.reply_text(
-        "2/7 What fields interest you? Separate with commas, e.g. ML, NLP, entrepreneurship",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    return INTERESTS
-
-
-async def got_interests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    try:
-        context.user_data["profile"]["fields_of_interest"] = _parse_interests(update.message.text)
-    except ValueError as exc:
-        await update.message.reply_text(str(exc))
-        return INTERESTS
-    _remember_answer(update, context, "fields_of_interest")
-    await update.message.reply_text(
-        "3/7 What are your skills? Separate with commas, e.g. Python, data analysis, public speaking "
-        "(or \"skip\")")
-    return SKILLS
-
-
-async def got_skills(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["profile"]["skills"] = _split_list(update.message.text)
-    _remember_answer(update, context, "skills")
-    await update.message.reply_text(
-        "4/7 Which languages do you speak? Add a level or test score if you have one, e.g. "
-        "Uzbek, Russian, English (IELTS 7)")
-    return LANGUAGES
-
-
-async def got_languages(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["profile"]["languages"] = _split_list(update.message.text)
-    _remember_answer(update, context, "languages")
-    await update.message.reply_text("5/7 Which country do you live in?")
+        f"2/{SETUP_QUESTIONS} Which country do you live in?",
+        reply_markup=ReplyKeyboardMarkup(COUNTRY_KEYBOARD, one_time_keyboard=True, resize_keyboard=True))
     return LOCATION
 
 
 async def got_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["profile"]["location"] = update.message.text.strip()
+    answer = update.message.text.strip()
+    if answer.lower() in ("other", "boshqa", "другая", "другое"):
+        await update.message.reply_text("Type the country you live in:", reply_markup=ReplyKeyboardRemove())
+        return LOCATION  # the next message is the country
+    context.user_data["profile"]["location"] = answer
     _remember_answer(update, context, "location")
-    await update.message.reply_text("6/7 How old are you?")
+    await _step(update, 3, "age")
+    await update.message.reply_text(f"3/{SETUP_QUESTIONS} How old are you?", reply_markup=ReplyKeyboardRemove())
     return AGE
 
 
@@ -319,29 +315,49 @@ async def got_age(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         await update.message.reply_text(str(exc))
         return AGE
     _remember_answer(update, context, "age")
+    await _step(update, 4, "fields")
     await update.message.reply_text(
-        "7/7 What are your goals? One or two sentences, e.g. \"international ML programs and research "
-        "to strengthen my university applications\""
-    )
-    return GOALS
+        f"4/{SETUP_QUESTIONS} Which fields interest you? Separate with commas, e.g. medicine, CS, economics")
+    return INTERESTS
 
 
-async def got_goals(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def got_interests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        context.user_data["profile"]["fields_of_interest"] = _parse_interests(update.message.text)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return INTERESTS
+    _remember_answer(update, context, "fields_of_interest")
+    return await _ask_english(update.message, update)
+
+
+async def _ask_english(message, update: Update) -> int:
+    await _step(update, 5, "english")
+    await message.reply_text(
+        f"5/{SETUP_QUESTIONS} What's your English level? (Most programs ask for it.)",
+        reply_markup=ReplyKeyboardMarkup(ENGLISH_KEYBOARD, one_time_keyboard=True, resize_keyboard=True))
+    return ENGLISH
+
+
+async def got_english(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Last question: save the profile, then the channels step (unless they have channels already)."""
     user_id = _uid(update)
-    _remember_answer(update, context, "goals")
     answers = context.user_data.pop("profile", {})
     existing = await db.get_user_profile(user_id)
-    # Keep settings /start doesn't ask about (fee limits) from an earlier profile.
-    kept = existing.model_dump(include={"max_application_fee", "no_fee_preferred"}) if existing else {}
-    profile = UserProfile(**kept, **answers, goals=update.message.text.strip())
+    # Keep what /start doesn't ask about (fees, and skills/goals/other languages told in chat or an older /start).
+    kept = existing.model_dump(include={"max_application_fee", "no_fee_preferred", "skills", "goals"}) if existing else {}
+    others = [lang for lang in (existing.languages if existing else []) if not lang.lower().startswith("english")]
+    profile = UserProfile(**{**kept, **answers}, languages=[_parse_english(update.message.text), *others])
     await db.store_user_profile(user_id, profile)
-    summary = (f"Saved ✓\n\nEducation: {profile.education_level}\nInterests: {', '.join(profile.fields_of_interest)}\n"
-               f"Skills: {', '.join(profile.skills) or '-'}\nLanguages: {', '.join(profile.languages) or '-'}\n"
-               f"Location: {profile.location}\nAge: {profile.age}\nGoals: {profile.goals}")
+    summary = (f"Saved ✓\n\nEducation: {profile.education_level.replace('_', ' ')}\nCountry: {profile.location}\n"
+               f"Age: {profile.age}\nInterests: {', '.join(profile.fields_of_interest)}\n"
+               f"{', '.join(profile.languages)}")
     if await db.get_user_channels(user_id):  # redoing /start: channels are already set up
-        await update.message.reply_text(f"{summary}\n\n{ALL_SET}")
+        await db.record_setup_step(user_id, SETUP_QUESTIONS + 1, "done", finished=True)
+        await update.message.reply_text(f"{summary}\n\n{ALL_SET}", reply_markup=ReplyKeyboardRemove())
         return ConversationHandler.END
-    await update.message.reply_text(f"{summary}\n\n{CHANNELS_QUESTION}")
+    await _step(update, SETUP_QUESTIONS + 1, "channels")
+    await update.message.reply_text(f"{summary}\n\n{CHANNELS_QUESTION}", reply_markup=ReplyKeyboardRemove())
     return CHANNELS
 
 
@@ -365,11 +381,19 @@ async def got_setup_channels(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await message.reply_text("I need at least one channel to watch: send its @username or t.me link, or "
                                  "forward me a post from it.")
         return CHANNELS
-    lines = [(await _add_channel(context, user_id, u))[1] for u in usernames[:MAX_CHANNELS_PER_USER]]
+    results = [(u, *await _add_channel(context, user_id, u, scan=False)) for u in usernames[:MAX_CHANNELS_PER_USER]]
+    lines = [reply for _, _, reply in results]
+    added = [re.search(r"@\w+", reply)[0] for _, status, reply in results if status == "added"]  # Telegram's spelling
+    monitor = context.application.bot_data.get("monitor")
+    if added and monitor is not None and SCAN_NEW_CHANNELS:  # ONE scan -> one summary for all of them
+        context.application.create_task(_run_backfill(monitor, added, user_id, context.bot))
     if not await db.get_user_channels(user_id):
         await message.reply_text("\n".join(lines) + "\n\nTry another channel.")
         return CHANNELS
-    await message.reply_text("\n".join(lines) + f"\n\n{ALL_SET}")
+    scanning = (f"\n\n🔍 Checking your channel{'' if len(added) == 1 else 's'} for posts that fit you…"
+                if added and monitor and SCAN_NEW_CHANNELS else "")
+    await db.record_setup_step(user_id, SETUP_QUESTIONS + 1, "done", finished=True)
+    await message.reply_text("\n".join(lines) + scanning + f"\n\n{ALL_SET}")
     return ConversationHandler.END
 
 
@@ -469,7 +493,8 @@ class _ForwardedFromChannelFilter(filters.MessageFilter):
 FORWARDED_FROM_CHANNEL = _ForwardedFromChannelFilter()
 
 
-async def _add_channel(context: ContextTypes.DEFAULT_TYPE, user_id: str, username: str) -> tuple[str, str]:
+async def _add_channel(context: ContextTypes.DEFAULT_TYPE, user_id: str, username: str,
+                       scan: bool = True) -> tuple[str, str]:
     """Validate one channel and start monitoring it for this user (join + background scan).
     Returns (status, reply line); status is 'added', 'already' or 'refused'. Shared by '@X' messages,
     forwarded posts and the last /start step."""
@@ -491,7 +516,7 @@ async def _add_channel(context: ContextTypes.DEFAULT_TYPE, user_id: str, usernam
     monitor = context.application.bot_data.get("monitor")
     if monitor is not None:
         await monitor.watch(channel)
-        if SCAN_NEW_CHANNELS:
+        if SCAN_NEW_CHANNELS and scan:  # (setup scans all its channels together: got_setup_channels)
             # Silent backfill: the user only sees notifications for matching posts. Background task: a scan
             # takes minutes (and waits in monitor's scan queue); awaiting it here would block this user's
             # next messages (PerUserProcessor keeps each user's updates in order).
@@ -667,7 +692,7 @@ def forwarded_summary(results: list[dict]) -> tuple[str, object, str]:
     return "\n".join(lines), None, note
 
 
-async def _run_backfill(monitor, channel: str, user_id: str, bot) -> None:
+async def _run_backfill(monitor, channel: str | list[str], user_id: str, bot) -> None:
     """monitor.backfill() sends the notifications itself; a total failure is only logged (users never
     see scan status messages). New posts from the channel are still checked live."""
     try:
@@ -1226,6 +1251,66 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------------------------------------------------------------- notifications (called by monitor)
 
 
+SCAN_SUMMARY_MAX = 5  # opportunities shown in the one message after a channel scan
+
+
+def _scan_rank(unit: dict) -> tuple:
+    """Best first: a moved save, then fit score, then the sooner deadline."""
+    match, opp = unit.get("match") or {}, unit.get("opportunity") or {}
+    score = match.get("fit_score") if match.get("fit_score") is not None else match.get("relevance_score")
+    return (not unit.get("extends_saved"), -(score or 0), str(opp.get("deadline_parsed") or "9999"))
+
+
+def scan_summary(channels: list[str], units: list[dict]) -> tuple[str, list[int], str]:
+    """(message, #IDs for buttons, chat-memory note) after scanning newly added channels: the best
+    SCAN_SUMMARY_MAX, listed soonest deadline first, instead of one notification per match."""
+    ranked = sorted({u["opportunity_id"]: u for u in units}.values(), key=_scan_rank)
+    shown = sorted(ranked[:SCAN_SUMMARY_MAX], key=lambda u: str((u.get("opportunity") or {}).get("deadline_parsed") or "9999"))
+    rest = ranked[SCAN_SUMMARY_MAX:]
+    several = len({u.get("scan_channel") for u in units}) > 1 or len(channels) > 1
+    source = "your channels" if several else channels[0]
+    if rest:
+        head = f"From {source}, the best {len(shown)} of {len(ranked)} that fit you:"
+    else:
+        head = f"From {source}, {'this one fits' if len(ranked) == 1 else 'these fit'} you:"
+    lines = [head]
+    for u in shown:
+        opp = u.get("opportunity") or {}
+        check = " · check eligibility first" if _verdict(u.get("match") or {}, opp).startswith("⚠️") else ""
+        where = f" · {u['scan_channel']}" if several and u.get("scan_channel") else ""
+        lines += ["", f"#{u['opportunity_id']} **{opp.get('title', '')}**", f"{_deadline_words(opp)}{check}{where}"]
+    lines += ["", "Tap a number for the details, the link and Save."]
+    if rest:
+        lines[-1] += (f" {len(rest)} more fit you too: ask me \"show me the rest\""
+                      + (f" or \"more from {channels[0]}\"." if len(channels) == 1 else "."))
+    note = ("\n(Also found in this scan, not shown: "
+            + "; ".join(f"#{u['opportunity_id']} {(u.get('opportunity') or {}).get('title', '')}" for u in rest[:20])
+            + ")") if rest else ""
+    return "\n".join(lines), [u["opportunity_id"] for u in shown], note
+
+
+async def send_scan_summary(bot, user_id: str, channels: list[str], found: list[tuple]) -> bool:
+    """The one message after a channel scan (monitor.backfill_channels). found = (message, result) per
+    match, already claimed as notified. Not delivered -> every claim is released (a later scan or live
+    post can send them)."""
+    units = [unit for _, unit in found]
+    text, ids, note = scan_summary(channels, units)
+    try:
+        try:
+            await bot.send_message(chat_id=int(user_id), text=to_html(text), parse_mode=ParseMode.HTML,
+                                   reply_markup=details_keyboard(ids), disable_web_page_preview=True)
+        except BadRequest:  # HTML Telegram won't accept: plain
+            await bot.send_message(chat_id=int(user_id), text=text, reply_markup=details_keyboard(ids),
+                                   disable_web_page_preview=True)
+    except Exception:
+        logger.exception("Scan summary for %s not delivered; %d match(es) released", user_id, len(units))
+        for unit in units:
+            await db.release_notification(unit["opportunity_id"], user_id)
+        return False
+    await db.add_chat_message(user_id, "assistant", text + note, "scan_summary")  # "show me the rest" works
+    return True
+
+
 async def send_notification(bot, user_id: str, post_text: str, post_entities: list[MessageEntity],
                             channel_username: str, message_id: int, result: dict) -> None:
     """1) the original post, formatting intact, + 'View in channel'; 2) score/explanation + actions.
@@ -1351,12 +1436,10 @@ def build_application(token: str, allowed_users: set[int] | None = None, invite_
         entry_points=[CommandHandler("start", start)],
         states={
             EDUCATION: [MessageHandler(text_only, got_education)],
-            INTERESTS: [MessageHandler(text_only, got_interests)],
-            SKILLS: [MessageHandler(text_only, got_skills)],
-            LANGUAGES: [MessageHandler(text_only, got_languages)],
             LOCATION: [MessageHandler(text_only, got_location)],
             AGE: [MessageHandler(text_only, got_age)],
-            GOALS: [MessageHandler(text_only, got_goals)],
+            INTERESTS: [MessageHandler(text_only, got_interests)],
+            ENGLISH: [MessageHandler(text_only, got_english)],
             CHANNELS: [MessageHandler(text_only | (FORWARDED_FROM_CHANNEL & filters.UpdateType.MESSAGE),
                                       got_setup_channels)],
         },

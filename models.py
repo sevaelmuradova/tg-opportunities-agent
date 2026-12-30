@@ -109,11 +109,11 @@ class UserProfile(BaseModel):
     age: int
     education_level: str
     fields_of_interest: list[str]
-    skills: list[str]
+    skills: list[str] = []  # no longer asked in /start (2026-12-30): added in chat ("I'm good at Python")
     languages: list[str]
     max_application_fee: float | None = None  # USD; None means no limit
     no_fee_preferred: bool = False
-    goals: str
+    goals: str = ""  # no longer asked in /start: added in chat
 
 
 class MatchResult(BaseModel):

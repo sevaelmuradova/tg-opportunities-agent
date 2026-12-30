@@ -140,6 +140,17 @@ CREATE TABLE IF NOT EXISTS post_items (
     PRIMARY KEY (post_id, item_id)
 );
 
+-- How far each person got in /start (bot.py), for the dashboard: where do people stop? step = the
+-- question they were last asked (1..N, then 'channels'); finished_at set when setup completed.
+CREATE TABLE IF NOT EXISTS setup_progress (
+    user_id     TEXT PRIMARY KEY,
+    step        INTEGER,
+    step_name   TEXT,
+    started_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    finished_at TIMESTAMP
+);
+
 -- Owner settings (e.g. 'stats_chat' = the private group that gets the daily stats line, set with /statshere).
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -1112,6 +1123,20 @@ async def set_post_items(post_id: int, item_ids: list[int]) -> None:
         await db.commit()
 
 
+async def record_setup_step(user_id: str, step: int, step_name: str, finished: bool = False) -> None:
+    """/start progress: the step the person was just asked (a new /start starts over)."""
+    async with _connect() as db:
+        if step == 1:
+            await db.execute("DELETE FROM setup_progress WHERE user_id = ?", (user_id,))
+        await db.execute(
+            "INSERT INTO setup_progress (user_id, step, step_name) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE "
+            "SET step = excluded.step, step_name = excluded.step_name, updated_at = CURRENT_TIMESTAMP",
+            (user_id, step, step_name))
+        if finished:
+            await db.execute("UPDATE setup_progress SET finished_at = CURRENT_TIMESTAMP WHERE user_id = ?", (user_id,))
+        await db.commit()
+
+
 async def get_setting(key: str) -> str | None:
     async with _connect() as db:
         async with db.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cur:
@@ -1488,7 +1513,8 @@ async def invited_user_ids() -> set[int]:
 # /deletemydata failed with "FOREIGN KEY constraint failed" for anyone who had ever been notified.
 USER_TABLES = ("notifications", "held_notifications", "match_results", "user_actions", "interaction_events",
                "chat_messages", "reminders", "user_memories", "digest_settings", "learning_state", "learned_rejected",
-               "monitored_channels", "notification_pause", "feedback", "invited_users", "channel_nudges", "user_profiles")
+               "monitored_channels", "notification_pause", "feedback", "invited_users", "channel_nudges", "setup_progress",
+               "user_profiles")
 
 
 async def delete_user_data(user_id: str) -> dict[str, int]:

@@ -31,3 +31,6 @@ eval_results/
 
 # Claude Code personal settings (permission rules)
 .claude/settings.local.json
+
+# accuracy dataset exports (export_dataset.py csv): real user data, stays on the server
+*.csv

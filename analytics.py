@@ -11,6 +11,32 @@ import db
 
 logger = logging.getLogger(__name__)
 
+import re
+
+# Funding of a post, read in code from what extraction stored (benefits, funding_details, fee, summary).
+_FULLY = re.compile(r"fully[\s-]*funded|full(y)?\s+(scholarship|funding|grant)|all expenses|all costs covered"
+                    r"|to['‘’`]?liq\s+(moliyalashtir|grant|qoplan)|to['‘’`]?liq\s+homiylik|barcha xarajat"
+                    r"|полностью\s+(финанс|оплач|покрыв)|полное\s+финансирование|все расходы|fully covered", re.I)
+_PARTLY = re.compile(r"partial(ly)?\s+(funded|scholarship|funding)|partly funded|tuition (waiver|discount)|discount"
+                     r"|scholarships? (are |is )?available|stipend|qisman|chegirma|частичн|скидк|стипенди", re.I)
+_PAID = re.compile(r"\$\s?\d|\d\s?(usd|eur|€|\$)|tuition|program fee|participation fee|registration fee|self[\s-]funded"
+                   r"|pullik|to['‘’`]?lov|so['‘’`]?m\b|платн|стоимост|взнос|оплат", re.I)
+_FREE = re.compile(r"\bfree\b|bepul|бесплатн", re.I)
+
+
+def funding_kind(row: dict) -> str:
+    text = " ".join(str(row.get(k) or "") for k in ("benefits", "funding_details", "application_fee", "summary"))
+    if _FULLY.search(text):
+        return "fully funded"
+    if _PARTLY.search(text):
+        return "partly funded"
+    if _PAID.search(text):
+        return "paid"
+    if _FREE.search(text):
+        return "free (no funding needed)"
+    return "not stated"
+
+
 OUTCOMES = ("applied", "saved", "dismissed", "opened", "no reaction")  # strongest first
 SCORE_BANDS = ((80, "80+"), (70, "70-79"), (60, "60-69"), (50, "50-59"), (0, "<50"))
 
@@ -49,7 +75,8 @@ async def notification_outcomes(days: int) -> list[dict]:
         """
         SELECT n.user_id, n.opportunity_id, date(n.created_at, 'localtime') AS day, n.source,
                COALESCE(n.channel_username, o.source_channel) AS channel, COALESCE(n.explore, 0) AS explore,
-               COALESCE(m.fit_score, m.relevance_score) AS score, m.eligibility, o.type, o.deadline_kind
+               COALESCE(m.fit_score, m.relevance_score) AS score, m.eligibility, o.type, o.deadline_kind,
+               o.benefits, o.funding_details, o.application_fee, o.summary
         FROM notifications n
         LEFT JOIN match_results m ON m.id = n.match_result_id
         LEFT JOIN opportunities o ON o.id = n.opportunity_id
@@ -64,6 +91,9 @@ async def notification_outcomes(days: int) -> list[dict]:
         key = (str(r["user_id"]), r["opportunity_id"])
         r["outcome"] = _outcome(actions.get(key, []), key in opened)
         r["band"] = _band(r["score"])
+        r["funding"] = funding_kind(r)
+        for k in ("benefits", "funding_details", "application_fee", "summary"):
+            r.pop(k, None)  # (only needed for the funding kind)
     return rows
 
 
@@ -124,6 +154,19 @@ async def funnel() -> list[dict]:
     return [{"step": s, "users": n} for s, n in steps] + [{
         "step": f"joined > 7 days ago and active in the last 7 days ({len(old)} joined that early)",
         "users": sum(1 for u in old if u["last_active"] and u["last_active"] >= week_ago)}]
+
+
+async def setup_dropoff() -> dict:
+    """/start progress (recorded since 2026-12-31): how many started, finished, and where the others
+    stopped (the question they were last asked)."""
+    rows = await _rows("SELECT step, step_name, finished_at FROM setup_progress")
+    stopped: dict[tuple, int] = {}
+    for r in rows:
+        if not r["finished_at"]:
+            key = (r["step"], r["step_name"])
+            stopped[key] = stopped.get(key, 0) + 1
+    return {"started": len(rows), "finished": sum(1 for r in rows if r["finished_at"]),
+            "stopped_at": [{"step": step, "question": name, "users": n} for (step, name), n in sorted(stopped.items())]}
 
 
 async def per_user(days: int) -> list[dict]:
@@ -213,6 +256,7 @@ async def dashboard_data(days: int = 30) -> dict:
                 "ai_calls": g["calls"], "ai_429": g["rate_limited"], "ai_failed": g["failed"],
                 "input_tokens": g["input_tokens"], "output_tokens": g["output_tokens"]},
         "funnel": await funnel(),
+        "setup": await setup_dropoff(),
         "daily": await daily(days),
         "by_band": sorted(_group(rows, lambda r: r["band"]),
                           key=lambda b: [lbl for _, lbl in SCORE_BANDS].index(b["name"]) if b["name"] in
@@ -220,6 +264,7 @@ async def dashboard_data(days: int = 30) -> dict:
         "by_channel": _group(rows, lambda r: r["channel"]),
         "by_eligibility": _group(rows, lambda r: r["eligibility"]),
         "by_type": _group(rows, lambda r: r["type"]),
+        "by_funding": _group(rows, lambda r: r["funding"]),
         "by_source": _group(rows, lambda r: ("bandit pick" if r["explore"] else r["source"])),
         "dismiss_reasons": await dismiss_reasons(days),
         "ai_by_purpose": g["by_purpose"],
