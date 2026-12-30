@@ -1484,9 +1484,11 @@ async def invited_user_ids() -> set[int]:
 
 # Every table with a user's own data (opportunities, embeddings, eligibility_checks and channel_progress
 # are shared/public: no user in them). Anonymous feedback has no user_id, so it can't be (and isn't) found.
-USER_TABLES = ("match_results", "user_actions", "notifications", "interaction_events", "chat_messages", "reminders",
-               "user_memories", "digest_settings", "learning_state", "learned_rejected", "monitored_channels",
-               "notification_pause", "held_notifications", "feedback", "invited_users", "channel_nudges", "user_profiles")
+# Order matters: notifications point at match_results (foreign key), so they go first. Seen 2026-12-30:
+# /deletemydata failed with "FOREIGN KEY constraint failed" for anyone who had ever been notified.
+USER_TABLES = ("notifications", "held_notifications", "match_results", "user_actions", "interaction_events",
+               "chat_messages", "reminders", "user_memories", "digest_settings", "learning_state", "learned_rejected",
+               "monitored_channels", "notification_pause", "feedback", "invited_users", "channel_nudges", "user_profiles")
 
 
 async def delete_user_data(user_id: str) -> dict[str, int]:

@@ -1965,6 +1965,16 @@ async def test_invite_delete_stats() -> None:
     await db.add_chat_message(uid, "user", "hello")
     await db.add_feedback("named feedback", uid, "New Person")
     await db.add_feedback("anonymous feedback")
+    # a notification pointing at a match (the foreign key that once made /deletemydata fail)
+    del_opp = await db.store_opportunity(OpportunityData(
+        title="Delete test program", type="program", deadline_raw=None, eligibility_requirements=None,
+        eligible_countries=[], education_level=[], eligible_fields=[], benefits=[], funding_details=None,
+        country="", apply_url=None, application_fee=None, summary="x", is_opportunity=True,
+        original_language="en"), "delete test raw", "@EduGrandsUz")
+    del_match = await db.store_match_result(del_opp, MatchResult(opportunity_title="x", passed_hard_filters=True,
+                                            relevance_score=80, match_explanation="x", action="worth_a_look"), uid)
+    await db.claim_notification(del_opp, uid, del_match, "live", "@EduGrandsUz", 1)
+    await db.record_action(del_opp, uid, "saved")
     stats_before = await db.usage_stats(7)
 
     update = make_update("/deletemydata")
