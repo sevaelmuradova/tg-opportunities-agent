@@ -72,6 +72,13 @@ th { color: var(--muted); font-weight: 600; cursor: pointer; }
   </section>
 
   <section class="card">
+    <h2>Messages the bot sent on its own</h2>
+    <p class="hint">Real Telegram messages, not chat replies (logged since 31 Dec). A notification is 2 messages (the post + the line under it); a channel-scan summary is 1.</p>
+    <div class="grid" id="sent-kpis" style="margin:8px 0"></div>
+    <div class="chart"><canvas id="c-sent"></canvas></div>
+  </section>
+
+  <section class="card">
     <h2>Notifications and what people did with them</h2>
     <p class="hint">Per day (Tashkent time). Saved/dismissed are counted on the day they were tapped.</p>
     <div class="chart"><canvas id="c-daily"></canvas></div>
@@ -182,10 +189,22 @@ function render(d) {
   const su = d.setup || {started: 0, finished: 0, stopped_at: []};
   const suTop = Math.max(1, su.started);
   document.getElementById("setup").innerHTML =
-    `<div class="row"><div>started</div><div class="bar-wrap"><div class="bar" style="width:100%"></div></div><div><b>${su.started}</b></div></div>
+    `<div class="row"><div>started</div><div class="bar-wrap"><div class="bar" style="width:${su.started ? 100 : 0}%"></div></div><div><b>${su.started}</b></div></div>
      <div class="row"><div>finished (with a channel)</div><div class="bar-wrap"><div class="bar" style="width:${100 * su.finished / suTop}%;background:var(--saved)"></div></div><div><b>${su.finished}</b></div></div>` +
     su.stopped_at.map(x => `<div class="row"><div>stopped at ${x.step}. ${esc(x.question)}</div><div class="bar-wrap"><div class="bar" style="width:${100 * x.users / suTop}%;background:var(--dismissed)"></div></div><div><b>${x.users}</b></div></div>`).join("")
     + (su.started ? "" : `<p class="hint">No one has started the new setup yet.</p>`);
+
+  const sm = d.sent || {total: 0, by_kind: {}, daily: [], avg_per_user_day: 0, max_user_day: 0};
+  document.getElementById("sent-kpis").innerHTML = [
+    [sm.total, "messages sent"], [sm.avg_per_user_day, "per user per day (days they got any)"],
+    [sm.max_user_day, "most to one user in a day" + (sm.max_user_day_date ? ` (${sm.max_user_day_date.slice(5)})` : ""), sm.max_user_day > 20 ? "bad" : ""],
+    ...Object.entries(sm.by_kind).filter(([, n]) => n).map(([k, n]) => [n, k.replace("_", " ")])
+  ].map(([v, l, cls]) => `<div class="card kpi"><div class="v ${cls || ""}">${v}</div><div class="l">${l}</div></div>`).join("");
+  const SENT_COLORS = {notification: css("--accent"), scan_summary: css("--saved"), reminder: css("--warn"),
+                       digest: css("--opened"), nudge: css("--silent"), pause: css("--dismissed")};
+  chart("c-sent", {type: "bar", data: {labels: sm.daily.map(r => r.day.slice(5)), datasets: Object.keys(SENT_COLORS).map(k =>
+    ({label: k.replace("_", " "), data: sm.daily.map(r => r[k] || 0), backgroundColor: SENT_COLORS[k]}))},
+    options: {scales: {x: {stacked: true}, y: {stacked: true}}}});
 
   const labels = d.daily.map(r => r.day.slice(5));
   const c = COLOR();
@@ -211,12 +230,12 @@ function render(d) {
   groupTable("t-source", d.by_source, "source");
   groupTable("t-funding", d.by_funding || [], "funding");
 
-  const uh = ["#", "joined", "stage", "channels", "notified", "mix", "saved %", ...OUT, "msgs", "AI calls", "dismiss reasons", "last active"];
+  const uh = ["#", "joined", "stage", "channels", "notified", "mix", "saved %", ...OUT, "bot msgs", "max/day", "their msgs", "AI calls", "dismiss reasons", "last active"];
   document.getElementById("t-users").innerHTML = `<tr>${uh.map(h => `<th>${h}</th>`).join("")}</tr>` + d.users.map(u => {
     const g = {...u, notified: u.notified || 1};
     return `<tr><td>${u.n}</td><td>${u.joined}</td><td class="${u.stage === "reacting" ? "" : "bad"}">${u.stage}</td>
       <td>${u.channels}</td><td>${u.notified}</td><td>${u.notified ? mixBar(g) : ""}</td><td>${u.notified ? pct(u.save_rate) : "-"}</td>
-      ${OUT.map(o => `<td>${u[o]}</td>`).join("")}<td>${u.messages}</td><td>${u.calls}</td>
+      ${OUT.map(o => `<td>${u[o]}</td>`).join("")}<td>${u.bot_msgs}</td><td class="${u.bot_msgs_max_day > 20 ? "bad" : ""}">${u.bot_msgs_max_day}</td><td>${u.messages}</td><td>${u.calls}</td>
       <td>${esc(Object.entries(u.dismiss_reasons).map(([r, n]) => `${r} ${n}`).join(", "))}</td><td>${u.last_active || "-"}</td></tr>`;
   }).join("");
 

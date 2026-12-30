@@ -1326,6 +1326,7 @@ async def send_scan_summary(bot, user_id: str, channels: list[str], found: list[
             await db.release_notification(unit["opportunity_id"], user_id)
         return False
     await db.add_chat_message(user_id, "assistant", text + note, "scan_summary")  # "show me the rest" works
+    await db.log_sent(user_id, "scan_summary")
     return True
 
 
@@ -1347,6 +1348,7 @@ async def send_notification(bot, user_id: str, post_text: str, post_entities: li
         chat_id=chat_id, text=to_html(format_score(result)), parse_mode=ParseMode.HTML,
         reply_markup=action_keyboard(result["opportunity_id"]),
     )
+    await db.log_sent(user_id, "notification", 1 if result.get("post_already_sent") else 2)
 
 
 # ---------------------------------------------------------------- wiring

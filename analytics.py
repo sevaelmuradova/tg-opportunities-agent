@@ -156,6 +156,37 @@ async def funnel() -> list[dict]:
         "users": sum(1 for u in old if u["last_active"] and u["last_active"] >= week_ago)}]
 
 
+SENT_KINDS = ("notification", "scan_summary", "reminder", "digest", "nudge", "pause")
+
+
+async def sent_messages(days: int) -> dict:
+    """Telegram messages the bot sent on its own (sent_messages, logged since 2026-12-31): per day and
+    kind, and per user (total, the busiest day). A notification is 2 messages (the post + the line under it)."""
+    rows = await _rows("SELECT user_id, kind, date(created_at, 'localtime') AS day, SUM(count) AS n FROM sent_messages "
+                       "WHERE created_at >= datetime('now', ?) GROUP BY user_id, kind, day", (f"-{days} days",))
+    per_user: dict[str, dict] = {}
+    for r in rows:
+        u = per_user.setdefault(str(r["user_id"]), {"total": 0, "by_day": {}})
+        u["total"] += r["n"]
+        u["by_day"][r["day"]] = u["by_day"].get(r["day"], 0) + r["n"]
+    user_days = [n for u in per_user.values() for n in u["by_day"].values()]
+    busiest = max(((n, d) for u in per_user.values() for d, n in u["by_day"].items()), default=(0, None))
+    today = date.today()
+    daily = []
+    for k in range(days - 1, -1, -1):
+        d = (today - timedelta(days=k)).isoformat()
+        daily.append({"day": d, **{kind: sum(r["n"] for r in rows if r["day"] == d and r["kind"] == kind)
+                                   for kind in SENT_KINDS}})
+    return {
+        "total": sum(r["n"] for r in rows),
+        "by_kind": {kind: sum(r["n"] for r in rows if r["kind"] == kind) for kind in SENT_KINDS},
+        "avg_per_user_day": round(sum(user_days) / len(user_days), 1) if user_days else 0,
+        "max_user_day": busiest[0], "max_user_day_date": busiest[1],
+        "daily": daily,
+        "per_user": {uid: {"total": u["total"], "max_day": max(u["by_day"].values())} for uid, u in per_user.items()},
+    }
+
+
 async def setup_dropoff() -> dict:
     """/start progress (recorded since 2026-12-31): how many started, finished, and where the others
     stopped (the question they were last asked)."""
@@ -174,6 +205,7 @@ async def per_user(days: int) -> list[dict]:
     outcomes = await notification_outcomes(days)
     usage = await db.usage_stats(days)
     calls = (await db.gemini_usage(days))["per_user"]
+    sent = (await sent_messages(days))["per_user"]
     reasons = await _rows(
         "SELECT user_id, notes FROM user_actions WHERE action = 'dismissed' AND notes LIKE 'reason:%' "
         "AND created_at >= datetime('now', ?)", (f"-{days} days",))
@@ -194,6 +226,7 @@ async def per_user(days: int) -> list[dict]:
                     "notified_all_time": u["notified"], "notified": len(mine), **counts,
                     "save_rate": _rate(counts["saved"] + counts["applied"], len(mine)),
                     "messages": u["messages"], "calls": round(calls.get(uid, 0)),
+                    "bot_msgs": sent.get(uid, {}).get("total", 0), "bot_msgs_max_day": sent.get(uid, {}).get("max_day", 0),
                     "dismiss_reasons": top_reason, "last_active": str(u["last_active"] or "")[:10]})
     return out
 
@@ -257,6 +290,7 @@ async def dashboard_data(days: int = 30) -> dict:
                 "input_tokens": g["input_tokens"], "output_tokens": g["output_tokens"]},
         "funnel": await funnel(),
         "setup": await setup_dropoff(),
+        "sent": await sent_messages(days),
         "daily": await daily(days),
         "by_band": sorted(_group(rows, lambda r: r["band"]),
                           key=lambda b: [lbl for _, lbl in SCORE_BANDS].index(b["name"]) if b["name"] in

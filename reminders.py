@@ -68,7 +68,7 @@ def format_custom(rem: dict, today: date) -> str:
     return "\n".join(lines)
 
 
-async def _deliver(bot, user_id: str, text: str, markup) -> str:
+async def _deliver(bot, user_id: str, text: str, markup, kind: str = "reminder") -> str:
     """'sent', 'retry' (network: release so the next check tries again) or 'drop' (e.g. the user
     blocked the bot: retrying every 30 minutes forever would be pointless)."""
     if not str(user_id).lstrip("-").isdigit():  # not a Telegram id (e.g. the old 'seva' test user)
@@ -80,6 +80,7 @@ async def _deliver(bot, user_id: str, text: str, markup) -> str:
         except BadRequest:  # HTML Telegram won't accept: send it plain
             await bot.send_message(chat_id=int(user_id), text=text, reply_markup=markup,
                                    disable_web_page_preview=True)
+        await db.log_sent(user_id, kind)
         return "sent"
     except BadRequest as exc:  # (a NetworkError subclass in PTB, so it must come first)
         logger.warning("Reminder to %s dropped: %s", user_id, exc)
@@ -127,7 +128,7 @@ async def send_channel_nudges(bot, today: date) -> int:
             continue
         if not await db.claim_channel_nudge(user_id):
             continue
-        status = await _deliver(bot, user_id, CHANNEL_NUDGE, None)
+        status = await _deliver(bot, user_id, CHANNEL_NUDGE, None, kind="nudge")
         if status == "retry":
             await db.release_channel_nudge(user_id)
         sent += status == "sent"

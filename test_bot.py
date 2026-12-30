@@ -2987,6 +2987,20 @@ async def test_scan_summary() -> None:
     check("summary not delivered -> its matches are released (can be sent later)",
           not sent and await db.claim_notification(opp, uid, None, "backfill", "@rue", 1))
 
+    import analytics
+    before = (await analytics.sent_messages(1))["per_user"].get(uid, {}).get("total", 0)
+    fake_bot = AsyncMock()
+    result = {"opportunity_id": opp, "opportunity": {"title": "x"}, "match": {"passed_hard_filters": True}}
+    await bot.send_notification(fake_bot, uid, "post", [], "@rue", 5, result)
+    await bot.send_notification(fake_bot, uid, "post", [], "@rue", 5, {**result, "post_already_sent": True})
+    await bot.send_scan_summary(fake_bot, uid, ["@rue"], [(None, unit(opp, 80, 10))])
+    import reminders
+    await reminders._deliver(fake_bot, uid, "digest text", None, kind="digest")
+    stats = await analytics.sent_messages(1)
+    check("messages the bot sends on its own are counted: notification 2 (1 for a later list item), summary 1, digest 1",
+          stats["per_user"][uid]["total"] - before == 5 and stats["by_kind"]["scan_summary"] >= 1
+          and stats["by_kind"]["digest"] >= 1 and stats["max_user_day"] >= 5)
+
 
 async def test_debounce() -> None:
     print("\n34. Debouncer: quick consecutive messages are answered once, together")

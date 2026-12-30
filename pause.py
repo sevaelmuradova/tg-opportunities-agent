@@ -78,6 +78,6 @@ async def resume_ended(bot, deliver, today: date | None = None) -> int:
     for user_id in await db.ended_pauses(today):
         resumed = await resume(user_id, today)
         await deliver(bot, user_id, "▶️ Your pause has ended: notifications are back on.\n\n"
-                      + missed_text(resumed, today), None)
+                      + missed_text(resumed, today), None, kind="pause")
         done += 1
     return done

@@ -98,7 +98,7 @@ async def send_digests(bot, now: datetime | None = None) -> int:
         text = await build_digest(user_id, today)
         if text is None:
             continue  # nothing to report: stays claimed, so it isn't rebuilt every 30 minutes
-        status = await _deliver(bot, user_id, text, None)
+        status = await _deliver(bot, user_id, text, None, kind="digest")
         if status == "retry":
             await db.release_digest(user_id, settings["last_sent"])
         sent += status == "sent"

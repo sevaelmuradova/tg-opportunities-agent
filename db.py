@@ -5,6 +5,7 @@ It is read on every connection, so tests can point it at a temp file.
 List fields are stored as JSON arrays in TEXT columns; dates as ISO 'YYYY-MM-DD' text.
 """
 import json
+import logging
 import random
 import re
 import os
@@ -139,6 +140,18 @@ CREATE TABLE IF NOT EXISTS post_items (
     position  INTEGER NOT NULL,
     PRIMARY KEY (post_id, item_id)
 );
+
+-- Every message the bot sent on its own (not chat replies), for the dashboard: is anyone flooded?
+-- kind: notification (count = 1 or 2 Telegram messages: the post + the line under it), scan_summary,
+-- reminder, digest, nudge, pause. Logged since 2026-12-31.
+CREATE TABLE IF NOT EXISTS sent_messages (
+    id         INTEGER PRIMARY KEY,
+    user_id    TEXT,
+    kind       TEXT,
+    count      INTEGER DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS sent_messages_at ON sent_messages (created_at);
 
 -- How far each person got in /start (bot.py), for the dashboard: where do people stop? step = the
 -- question they were last asked (1..N, then 'channels'); finished_at set when setup completed.
@@ -1123,6 +1136,17 @@ async def set_post_items(post_id: int, item_ids: list[int]) -> None:
         await db.commit()
 
 
+async def log_sent(user_id: str, kind: str, count: int = 1) -> None:
+    """Count a message the bot sent on its own (best effort: never breaks a send)."""
+    try:
+        async with _connect() as db:
+            await db.execute("INSERT INTO sent_messages (user_id, kind, count) VALUES (?, ?, ?)",
+                             (str(user_id), kind, count))
+            await db.commit()
+    except Exception:
+        logging.getLogger(__name__).exception("Couldn't log a sent message")
+
+
 async def record_setup_step(user_id: str, step: int, step_name: str, finished: bool = False) -> None:
     """/start progress: the step the person was just asked (a new /start starts over)."""
     async with _connect() as db:
@@ -1514,6 +1538,7 @@ async def invited_user_ids() -> set[int]:
 USER_TABLES = ("notifications", "held_notifications", "match_results", "user_actions", "interaction_events",
                "chat_messages", "reminders", "user_memories", "digest_settings", "learning_state", "learned_rejected",
                "monitored_channels", "notification_pause", "feedback", "invited_users", "channel_nudges", "setup_progress",
+               "sent_messages",
                "user_profiles")
 
 
