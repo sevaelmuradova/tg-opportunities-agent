@@ -2,9 +2,12 @@
 from the model (before extract.fix_year existed). Uses the day the post was stored (created_at) as
 the publish date. Prints only opportunity ids, titles and dates (public channel data).
 
-    .venv/bin/python fix_deadline_years.py          # dry run: shows what would change
-    .venv/bin/python fix_deadline_years.py --apply  # writes the changes
+    .venv/bin/python scripts/fix_deadline_years.py          # dry run: shows what would change
+    .venv/bin/python scripts/fix_deadline_years.py --apply  # writes the changes
 """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # the bot's modules live in the repo root
 import os
 import sqlite3
 import sys

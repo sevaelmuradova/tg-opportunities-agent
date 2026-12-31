@@ -1,4 +1,8 @@
-"""Run: python pipeline_test.py  (Layer 1 extraction -> Layer 2 matching, calls the real Gemini API)"""
+"""Run: python tests/pipeline_test.py  (Layer 1 extraction -> Layer 2 matching, calls the real Gemini API)"""
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]  # the bot's modules + scripts/ (tests import eval_run)
 import asyncio
 
 from extract import extract_opportunity

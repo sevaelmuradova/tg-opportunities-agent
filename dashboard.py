@@ -4,8 +4,8 @@ through an SSH tunnel:
 
     gcloud compute ssh <vm> -- -L 8080:localhost:8080      then open http://localhost:8080
 
-Routes: /  -> dashboard.html,  /api/data?days=N  -> analytics.dashboard_data(N) as JSON,
-/accuracy -> accuracy.html,  /api/accuracy?days=N -> export_dataset.accuracy_data(N) (profiles + posts + verdicts).
+Routes: /  -> web/dashboard.html,  /api/data?days=N  -> analytics.dashboard_data(N) as JSON,
+/accuracy -> web/accuracy.html,  /api/accuracy?days=N -> export_dataset.accuracy_data(N) (profiles + posts + verdicts).
 DASHBOARD_PORT (env, default 8080; 0 = off). Requests whose Host isn't localhost are refused (a web
 page elsewhere can't read it through DNS rebinding).
 """
@@ -20,8 +20,9 @@ import analytics
 
 logger = logging.getLogger(__name__)
 
-PAGE = Path(__file__).with_name("dashboard.html")
-ACCURACY_PAGE = Path(__file__).with_name("accuracy.html")
+WEB = Path(__file__).resolve().parent / "web"
+PAGE = WEB / "dashboard.html"
+ACCURACY_PAGE = WEB / "accuracy.html"
 ALLOWED_DAYS = (7, 14, 30, 90)
 LOCAL_HOSTS = ("localhost", "127.0.0.1")
 

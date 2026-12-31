@@ -1,4 +1,8 @@
-"""Run: python test_bot.py  (offline: fake Telegram objects, temp DB, agent/pipeline stubbed - no API calls)"""
+"""Run: python tests/test_bot.py  (offline: fake Telegram objects, temp DB, agent/pipeline stubbed - no API calls)"""
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]  # the bot's modules + scripts/ (tests import eval_run)
 import asyncio
 import re
 import json

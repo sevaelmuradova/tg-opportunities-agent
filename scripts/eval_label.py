@@ -1,7 +1,7 @@
 """Label real stored posts for the eval set.
 
-Run:  .venv/bin/python eval_label.py            (resumes where you left off)
-      .venv/bin/python eval_label.py --relabel  (go through already-labelled posts again)
+Run:  .venv/bin/python scripts/eval_label.py            (resumes where you left off)
+      .venv/bin/python scripts/eval_label.py --relabel  (go through already-labelled posts again)
 
 For each post:
   y = my field and I can apply          n = not my field / not useful
@@ -10,6 +10,9 @@ For each post:
 "Would want a notification" = y or u. e/u let the eval check fit and eligibility separately. Labels go to eval_labels.json, which is gitignored: it's your personal
 preferences. Read-only on the database, so it's safe while the bot is running.
 """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # the bot's modules live in the repo root
 import argparse
 import json
 import sqlite3
@@ -20,7 +23,7 @@ from pathlib import Path
 import config  # noqa: F401  -- loads .env (DB_PATH)
 import db
 
-LABELS_PATH = Path(__file__).parent / "eval_labels.json"
+LABELS_PATH = Path(__file__).resolve().parent.parent / "eval_labels.json"
 CHOICES = {"y": "relevant + eligible", "n": "not relevant", "e": "relevant, NOT eligible",
            "u": "relevant, eligibility unclear", "x": "not an opportunity"}
 

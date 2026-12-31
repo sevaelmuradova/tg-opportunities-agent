@@ -1,4 +1,8 @@
-"""Run: python test_agent.py  (temp SQLite DB; each message makes 2 real Gemini calls)"""
+"""Run: python tests/test_agent.py  (temp SQLite DB; each message makes 2 real Gemini calls)"""
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]  # the bot's modules + scripts/ (tests import eval_run)
 import asyncio
 import os
 import re

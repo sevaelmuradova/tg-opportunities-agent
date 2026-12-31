@@ -17,6 +17,16 @@ relevant ones. You can also chat with it in Uzbek, Russian or English: "show me 
 4. **Reminders** (`reminders.py`): every morning it messages you about saved opportunities whose
    deadline is 7, 3 or 1 days away or today, plus any reminder you asked for.
 
+## Project layout
+```
+main.py, bot.py, db.py, matcher.py, …   the bot itself (flat: modules import each other by name)
+tests/     test files (+ sample_profile.py, a made-up user)
+scripts/   tools you run by hand: eval_label.py, eval_run.py, fix_deadline_years.py
+web/       the private dashboard pages (dashboard.html, accuracy.html)
+deploy/    server setup (systemd service, backups, DEPLOY.md)
+```
+Run everything from the repo root, e.g. `.venv/bin/python tests/test_bot.py`.
+
 ## First-run setup
 
 ### 1. Create a bot with BotFather
@@ -164,8 +174,8 @@ you can't apply to is never notified, however well it fits.
 
 ## Measuring quality (eval set)
 ```bash
-.venv/bin/python eval_label.py   # label your real stored posts (keys below)
-.venv/bin/python eval_run.py     # re-score them, see precision/recall and where the bot disagrees with you
+.venv/bin/python scripts/eval_label.py   # label your real stored posts (keys below)
+.venv/bin/python scripts/eval_run.py     # re-score them, see precision/recall and where the bot disagrees with you
 ```
 Labels: **y** my field and I can apply · **n** not my field · **e** my field but I'm not eligible ·
 **u** my field, eligibility unclear (I'd email) · **x** not an opportunity. The report checks fit and
@@ -176,9 +186,9 @@ prompt to see whether it actually got better.
 
 ## Tests
 ```bash
-.venv/bin/python test_bot.py         # offline, no API calls
-.venv/bin/python test_extraction.py  # these call the real Gemini API
-.venv/bin/python test_matching.py
-.venv/bin/python test_db.py
-.venv/bin/python test_agent.py
+.venv/bin/python tests/test_bot.py         # offline, no API calls
+.venv/bin/python tests/test_extraction.py  # these call the real Gemini API
+.venv/bin/python tests/test_matching.py
+.venv/bin/python tests/test_db.py
+.venv/bin/python tests/test_agent.py
 ```

@@ -1,15 +1,18 @@
 """Measure how well scoring agrees with your labels (from eval_label.py).
 
-Run:  .venv/bin/python eval_run.py                  (current prompts + profile + feedback examples)
-      .venv/bin/python eval_run.py --no-feedback    (same, without learning level 1: to compare)
-      .venv/bin/python eval_run.py --reextract      (also re-run extraction from the raw post text)
-      .venv/bin/python eval_run.py --no-web         (eligibility from the post only, no official-page check)
+Run:  .venv/bin/python scripts/eval_run.py                  (current prompts + profile + feedback examples)
+      .venv/bin/python scripts/eval_run.py --no-feedback    (same, without learning level 1: to compare)
+      .venv/bin/python scripts/eval_run.py --reextract      (also re-run extraction from the raw post text)
+      .venv/bin/python scripts/eval_run.py --no-web         (eligibility from the post only, no official-page check)
 
 "Would notify" uses the live rule (matcher.should_notify). Each labelled post is re-scored with Gemini (one call per post that passes the hard filters; two with
 --reextract; plus one official-page read for posts that fit but aren't clearly eligible, cached).
 The only database writes are to that eligibility cache (eligibility_checks). Results are
 saved to eval_results/<time>.json and compared with the previous run.
 """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # the bot's modules live in the repo root
 import argparse
 import asyncio
 import json
@@ -23,7 +26,7 @@ from extract import extract_opportunity
 from matcher import FIT_MIN, match_opportunity, should_notify
 from models import OpportunityData
 
-RESULTS_DIR = Path(__file__).parent / "eval_results"
+RESULTS_DIR = Path(__file__).resolve().parent.parent / "eval_results"
 DELAY = 0.5  # seconds between posts (free tier)
 
 
@@ -144,7 +147,7 @@ async def main() -> None:
 
     data = load_labels()
     if not data["labels"]:
-        raise SystemExit("No labels yet: run .venv/bin/python eval_label.py first")
+        raise SystemExit("No labels yet: run .venv/bin/python scripts/eval_label.py first")
     user_id = data["user_id"]
     profile = await db.get_user_profile(user_id)
 
@@ -178,7 +181,7 @@ async def main() -> None:
     report_channels(run["by_channel"])
     if failed := len(items) - len(scored):
         print(f"\n{failed} posts failed (see {out.name}); metrics cover the rest.")
-    print(f"\nSaved {out.relative_to(Path(__file__).parent)}")
+    print(f"\nSaved {out.relative_to(RESULTS_DIR.parent)}")
 
 
 if __name__ == "__main__":

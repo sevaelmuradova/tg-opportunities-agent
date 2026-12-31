@@ -9,9 +9,13 @@ x ten realistic opportunities. Every pair has the expected outcome written down 
 Reports notification precision/recall per person, eligibility verdicts on fitting posts, and every
 disagreement with the model's reasons. The official-page check is off (the posts are made up).
 
-Run: .venv/bin/python test_personas.py          (~60 scoring calls, one per pair)
-     .venv/bin/python test_personas.py --batch  (~10: all six people per post in one call, like the monitor)
+Run: .venv/bin/python tests/test_personas.py          (~60 scoring calls, one per pair)
+     .venv/bin/python tests/test_personas.py --batch  (~10: all six people per post in one call, like the monitor)
 """
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]  # the bot's modules + scripts/ (tests import eval_run)
 import asyncio
 from datetime import date, timedelta
 import sys

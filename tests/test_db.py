@@ -1,4 +1,8 @@
-"""Run: python test_db.py  (uses a temp SQLite file; the pipeline steps call the real Gemini API)"""
+"""Run: python tests/test_db.py  (uses a temp SQLite file; the pipeline steps call the real Gemini API)"""
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]  # the bot's modules + scripts/ (tests import eval_run)
 import asyncio
 import os
 import tempfile
