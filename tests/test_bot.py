@@ -441,6 +441,45 @@ async def test_search_by_channel(opp_id: int) -> None:
           and "channel" not in everything)
 
 
+async def test_search_by_deadline() -> None:
+    print("\n===== 4c. agent search filtered by deadline date (in code) =====")
+    uid, today = "880088", date.today()
+
+    async def seed(title, days, score=80):
+        opp = OpportunityData(title=title, type="competition", deadline_raw="x", eligibility_requirements=None,
+                              eligible_countries=[], education_level=[], eligible_fields=[], benefits=[],
+                              funding_details=None, country="online", apply_url=f"https://{title.split()[0].lower()}.example",
+                              application_fee=None, summary="x", is_opportunity=True, original_language="en",
+                              deadline_parsed=today + timedelta(days=days))
+        oid = await db.store_opportunity(opp, f"deadline seed {title}", "@EduGrandsUz")
+        await db.store_match_result(oid, MatchResult(opportunity_title=title, passed_hard_filters=True,
+                                                     relevance_score=score, match_explanation="x",
+                                                     action="worth_a_look"), uid)
+        return oid
+    soon = await seed("Soon Hackathon", 3, score=60)
+    edge = await seed("Edge Challenge", 10, score=70)
+    late = await seed("Late Essay Prize", 12, score=95)   # best score, but after the date
+    later = await seed("Later Olympiad", 20, score=90)
+    cut = (today + timedelta(days=10)).isoformat()
+    by = await bot.tools.search_opportunities(uid, "", deadline_before=cut)
+    check("'by <date>': only posts closing on or before it (that day included), soonest first, not by score",
+          [o["id"] for o in by["opportunities"]] == [soon, edge] and by["deadline_filter"] == f"on or before {cut}")
+    check("...and the result tells the reply the range was checked in code",
+          "Checked in code" in by["deadline_note"] and cut in by["deadline_note"])
+    after = await bot.tools.search_opportunities(uid, "", deadline_after=(today + timedelta(days=11)).isoformat(),
+                                                 deadline_before=(today + timedelta(days=30)).isoformat())
+    check("'between' range: both ends applied, soonest first", [o["id"] for o in after["opportunities"]] == [late, later])
+    none = await bot.tools.search_opportunities(uid, "", deadline_before=(today + timedelta(days=1)).isoformat())
+    check("nothing in range -> empty, and told never to offer posts outside the dates",
+          none["count"] == 0 and "never offer posts" in none["deadline_note"])
+    check("an ISO timestamp is accepted; a non-date is a clear error",
+          (await bot.tools.search_opportunities(uid, "", deadline_before=cut + "T00:00:00"))["count"] == 2
+          and "error" in await bot.tools.search_opportunities(uid, "", deadline_before="jan 10"))
+    plain = await bot.tools.search_opportunities(uid, "")
+    check("without a date: unchanged (best score first, no deadline fields)",
+          [o["id"] for o in plain["opportunities"]][:2] == [late, later] and "deadline_filter" not in plain)
+
+
 async def test_callbacks(opp_id: int) -> None:
     print("\n===== 5. button callbacks update the DB =====")
     ctx = make_context()
@@ -3055,6 +3094,7 @@ async def main() -> None:
     opp_id = await seed_opportunity()
     await test_notification(opp_id)
     await test_search_by_channel(opp_id)
+    await test_search_by_deadline()
     await test_callbacks(opp_id)
     await test_monitor(opp_id)
     await test_backfill()

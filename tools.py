@@ -52,6 +52,7 @@ GENERIC_QUERY_WORDS = {
     "hasn", "have", "has", "ones", "one", "all", "any", "every", "everything", "show", "list", "give", "find",
     "can", "could", "apply", "applying", "register", "which", "that", "the", "a", "an", "for", "me", "my", "i",
     "to", "of", "in", "with", "new", "latest", "recent", "best", "relevant", "good", "posts", "post", "items",
+    "program", "programs", "programme", "programmes",  # users say "programs" for any kind ("summer programs" keeps "summer")
 }
 MAX_RESULTS = 15
 
@@ -62,28 +63,54 @@ def topic_of(query: str | None) -> str:
     return (query or "").strip() if any(w not in GENERIC_QUERY_WORDS for w in words) else ""
 
 
+def _iso_day(value) -> str | None:
+    """'2027-01-10' (or a longer ISO timestamp) -> '2027-01-10'; empty -> None; anything else -> ValueError."""
+    if value in (None, ""):
+        return None
+    return date.fromisoformat(str(value).strip()[:10]).isoformat()
+
+
 async def search_opportunities(user_id: str, query: str = "", type: str | None = None, min_score: int = 50,
-                               channel: str | None = None, include_closed: bool = False, limit: int | None = None) -> dict:
+                               channel: str | None = None, include_closed: bool = False, limit: int | None = None,
+                               deadline_before: str | None = None, deadline_after: str | None = None) -> dict:
+    """deadline_before / deadline_after (ISO, inclusive) are applied in code (seen: "deadline by jan 10"
+    answered with Jan 11/15/17 posts as "around then", because the search had no date filter)."""
     channel = db.normalize_channel(channel)
     query = topic_of(query)
+    try:
+        before, after = _iso_day(deadline_before), _iso_day(deadline_after)
+    except ValueError:
+        return {"error": "deadline_before / deadline_after must be dates like 2027-01-10"}
+    dated = bool(before or after)
     # default: 5 suggestions for a topic; 10 for a plain list ("the open ones from @X"), where 5 silently cut
     # real matches (a fair in 6th place went missing)
-    limit = max(1, min(MAX_RESULTS, int(limit or (5 if query else 10))))
+    limit = max(1, min(MAX_RESULTS, int(limit or (5 if query and not dated else 10))))
+    window = {"channel": channel, "include_closed": bool(include_closed),
+              "deadline_before": before, "deadline_after": after}
     results = None
     if query:
         try:  # semantic: rank everything that passes the filters by meaning
-            candidates = await db.search_opportunities(user_id, "", type, int(min_score), limit=200, channel=channel,
-                                                       include_closed=bool(include_closed))
+            candidates = await db.search_opportunities(user_id, "", type, int(min_score), limit=200, **window)
             results = await semantic.rank(query, candidates, limit=limit)
         except Exception as exc:  # embedding API down/unavailable -> plain keyword search
             # (exc.__class__, not type(exc): the `type` parameter shadows the builtin here)
             logger.warning("Semantic search failed (%s: %s); using keyword search", exc.__class__.__name__, exc)
     if results is None:
-        results = await db.search_opportunities(user_id, query, type, int(min_score), limit=limit, channel=channel,
-                                                include_closed=bool(include_closed))
+        results = await db.search_opportunities(user_id, query, type, int(min_score), limit=limit, **window)
+    if dated:  # a date question is answered in date order
+        results = sorted(results, key=lambda o: o.get("deadline_parsed") or "9999")
     out = {"query": query, "type": type, "min_score": min_score,
            "deadlines": "including closed ones" if include_closed else "only still open (deadline not passed)",
            "count": len(results), "opportunities": [_with_days_left(o, date.today()) for o in results]}
+    if dated:
+        span = (f"between {after} and {before}" if before and after else
+                f"on or before {before}" if before else f"on or after {after}")
+        out["deadline_filter"] = span
+        out["deadline_note"] = (
+            f"Checked in code: every item here closes {span} (posts with no deadline are left out), soonest "
+            "first. List them all in this order and say they close " + span + ". "
+            + ("" if results else f"None found: say nothing that fits them closes {span}; never offer posts "
+               "outside the dates as 'around then'."))
     if channel:
         # Only already-processed posts are searchable. Spell out which case this is, so the reply
         # can't confuse "nothing relevant" with "nothing from this channel has been scanned yet".

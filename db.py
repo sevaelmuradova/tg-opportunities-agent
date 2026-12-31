@@ -559,7 +559,10 @@ WHERE lm.relevance_score >= :min_score          -- NULL (failed hard filters) ne
   AND (:channel IS NULL OR o.source_channel = :channel COLLATE NOCASE)
   AND (:include_closed OR {open_sql})
   AND ({keyword_clause})
-ORDER BY lm.relevance_score DESC, o.deadline_parsed
+  AND (:before IS NULL OR (o.deadline_parsed IS NOT NULL AND substr(o.deadline_parsed, 1, 10) <= :before))
+  AND (:after IS NULL OR (o.deadline_parsed IS NOT NULL AND substr(o.deadline_parsed, 1, 10) >= :after))
+ORDER BY CASE WHEN :before IS NOT NULL OR :after IS NOT NULL THEN o.deadline_parsed END,
+         lm.relevance_score DESC, o.deadline_parsed
 LIMIT :limit
 """
 SEARCH_COLUMNS = ("o.title", "o.summary", "o.type", "o.eligible_fields", "o.benefits", "o.eligibility_requirements")
@@ -584,14 +587,17 @@ def normalize_channel(channel: str | None) -> str | None:
 async def search_opportunities(
     user_id: str, query: str, type: str | None = None, min_score: int = 50, limit: int = 5,
     channel: str | None = None, include_closed: bool = False,
+    deadline_before: str | None = None, deadline_after: str | None = None,
 ) -> list[dict]:
     """Opportunities matching ANY keyword (case-insensitive) in title/summary/fields/etc.,
     scored >= min_score for this user, not dismissed, best score first. Empty query = no keyword filter.
     channel (e.g. '@EduGrandsUz', case-insensitive) limits results to posts from that channel.
     Only still-open posts (OPEN_SQL: deadline not passed, or rolling and recent; no deadline stated = not
-    open) unless include_closed."""
+    open) unless include_closed. deadline_before / deadline_after (ISO dates, inclusive): only posts with
+    a set deadline in that range (no-deadline and rolling posts left out), soonest deadline first."""
     params: dict = {"user_id": user_id, "type": type, "min_score": min_score, "limit": limit,
                     "channel": normalize_channel(channel), "include_closed": int(bool(include_closed)),
+                    "before": deadline_before, "after": deadline_after,
                     **_open_params(date.today())}
     clauses = []
     for i, term in enumerate(search_terms(query)):

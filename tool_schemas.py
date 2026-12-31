@@ -64,6 +64,20 @@ FUNCTION_DECLARATIONS = [
                     "description": "true only if the user asks for past/expired/closed ones too. Default "
                     "false: only opportunities whose deadline hasn't passed (or have none).",
                 },
+                "deadline_before": {
+                    "type": "STRING",
+                    "nullable": True,
+                    "description": "Only posts whose deadline is on or before this date, as YYYY-MM-DD, when "
+                    "the user gives a date or period: 'by Jan 10' / 'before the 10th' / '10-yanvargacha' / "
+                    "'до 10 января' -> that date; 'this week' -> today + 6 days; 'this month' -> the month's "
+                    "last day. Resolve the year from today's date (the next such date). Null otherwise.",
+                },
+                "deadline_after": {
+                    "type": "STRING",
+                    "nullable": True,
+                    "description": "Only posts whose deadline is on or after this date (YYYY-MM-DD): 'after "
+                    "Jan 10', 'in February' (with deadline_before = Feb's last day). Null otherwise.",
+                },
             },
             "required": ["query"],
         },

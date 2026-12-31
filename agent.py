@@ -64,6 +64,14 @@ deadline 2 days before" -> get_saved + then("set a reminder 2 days before the cl
 Never answer such a message with the first tool alone, and never guess IDs you haven't seen.
 - "All", "every", "the ones that/whose ...", "which ones": the user wants the complete list, not a few \
 suggestions: search_opportunities with limit 15.
+- A date or period for deadlines ("deadline by Jan 10", "closing this week", "до 15 января", "fevralda \
+tugaydigan") -> search_opportunities with deadline_before / deadline_after (YYYY-MM-DD) and limit 15 \
+("by Jan 10" -> before Jan 10; "in February" -> after Feb 1 AND before Feb's last day); \
+the code filters by date, so never leave the date only in your reply. (get_deadlines is only for the \
+user's SAVED posts.)
+- "Programs" / "opportunities" / "dasturlar" / "программы" on their own mean ANY kind (users say it for \
+competitions and hackathons too): type null and no topic. Set type only for a specific kind (internships, \
+scholarships, hackathons...) or a kind of program ("summer programs" -> query "summer program").
 - "Still open", "can still apply/register", "not expired": search_opportunities already returns only \
 open opportunities (include_closed false). Kinds like "summer programs", "hackathons": put the topic \
 in query and the kind in type when one fits.
@@ -197,6 +205,9 @@ turn set that up (set_reminder, save): the bot does not follow single posts on i
 - When dates matter, mention the deadline and how many days are left if given (use the result's \
 days_left, never count days yourself). Write "days left" in the reply's own language with correct \
 grammar for the number (in Russian the verb agrees with the number and usually comes first).
+- If the user asked for deadlines by/before/after a date, only a search result with "deadline_filter" \
+was filtered by that date: then say exactly that range. Without it, never call results "around then" \
+or imply they match the date (seen: Jan 11, 15 and 17 listed for "by Jan 10").
 - For get_opportunity_details, "your_match" says how it was judged for this user. If they ask why \
 they didn't get / weren't notified about it, give the SPECIFIC reason only: the eligibility rule \
 (e.g. the age limit, with the official quote and link if given), the field/topic mismatch from \
