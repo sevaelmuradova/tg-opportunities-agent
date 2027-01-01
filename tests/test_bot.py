@@ -394,7 +394,7 @@ async def test_setup_reminder() -> None:
     printed = out.getvalue()
     check("--send: the message goes out (bold title, HTML), someone who blocked the bot is skipped",
           unfinished in first and blocked not in first and sent_to[0][2] == "HTML"
-          and sent_to[0][1].startswith("<b>recovering from too much olivye?</b>\n") and "/start" in sent_to[0][1]
+          and sent_to[0][1].startswith("<b>recovering from too much olivye?</b>\n\n") and "/start" in sent_to[0][1]
           and "/feedback" in sent_to[0][1])
     check("...running it twice never messages anyone twice; output has counts only, no ids",
           [s[0] for s in sent_to].count(unfinished) == 1 and unfinished not in printed and blocked not in printed

@@ -28,10 +28,10 @@ import db
 KIND = "setup_reminder"
 # Owner's text (2027-01-01). Title bold, the rest plain; /start and /feedback are tappable in Telegram.
 MESSAGE = (
-    "<b>recovering from too much olivye?</b>\n"
+    "<b>recovering from too much olivye?</b>\n\n"
     "i could've already been sending you opportunities that actually fit you… if only you'd finished your profile 👀\n"
     "setup is now way quicker! tap /start\n\n"
-    "and if something stopped you last time, or you have any feedback, let me know in /feedback\n"
+    "and if something stopped you last time, or you have any feedback, let me know in /feedback\n\n"
     "cheers!"
 )
 PAUSE = 0.2  # seconds between sends (Telegram allows ~30 messages/s; no need to hurry)
