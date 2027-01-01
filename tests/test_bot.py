@@ -362,6 +362,47 @@ async def test_profile_required() -> None:
     await db.delete_user_data(str(newbie))
 
 
+async def test_setup_reminder() -> None:
+    print("\n===== 2d. one-time message to people who never finished setup (scripts/remind_unfinished.py) =====")
+    import contextlib, io, sys as _sys
+    import remind_unfinished as ru
+    from telegram.error import Forbidden
+    unfinished, blocked, finished = "515151", "525252", "535353"
+    for uid in (unfinished, blocked, finished):
+        await db.add_invited(uid)
+    await db.store_user_profile(finished, bot.UserProfile(location="Uzbekistan", age=17, education_level="high school",
+                                                          fields_of_interest=["x"], languages=[]))
+    people = await ru.recipients()
+    check("recipients: opened the bot with no profile; whoever finished setup is left out",
+          unfinished in people and blocked in people and finished not in people)
+    sent_to = []
+
+    class FakeBot:
+        def __init__(self, token): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def send_message(self, chat_id, text, parse_mode=None):
+            if str(chat_id) == blocked:
+                raise Forbidden("bot was blocked by the user")
+            sent_to.append((str(chat_id), text, parse_mode))
+    out = io.StringIO()
+    with patch.object(ru, "Bot", FakeBot), patch.object(_sys, "argv", ["x", "--send"]), \
+            patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "t"}), contextlib.redirect_stdout(out):
+        await ru.main()
+        first = [s[0] for s in sent_to]
+        await ru.main()  # run twice by mistake
+    printed = out.getvalue()
+    check("--send: the message goes out (bold title, HTML), someone who blocked the bot is skipped",
+          unfinished in first and blocked not in first and sent_to[0][2] == "HTML"
+          and sent_to[0][1].startswith("<b>recovering from too much olivye?</b>\n") and "/start" in sent_to[0][1]
+          and "/feedback" in sent_to[0][1])
+    check("...running it twice never messages anyone twice; output has counts only, no ids",
+          [s[0] for s in sent_to].count(unfinished) == 1 and unfinished not in printed and blocked not in printed
+          and "1 sent" in printed)
+    for uid in (unfinished, blocked, finished):
+        await db.delete_user_data(uid)
+
+
 async def test_text_to_agent() -> None:
     print("\n===== 3. text message -> agent -> reply =====")
     ctx = make_context()
@@ -3203,6 +3244,7 @@ async def main() -> None:
     await test_update_profile_modes()
     await test_channels()
     await test_profile_required()
+    await test_setup_reminder()
     await test_text_to_agent()
     opp_id = await seed_opportunity()
     await test_notification(opp_id)

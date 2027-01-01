@@ -157,7 +157,7 @@ async def funnel() -> list[dict]:
         "users": sum(1 for u in old if u["last_active"] and u["last_active"] >= week_ago)}]
 
 
-SENT_KINDS = ("notification", "scan_summary", "reminder", "digest", "nudge", "pause")
+SENT_KINDS = ("notification", "scan_summary", "reminder", "digest", "nudge", "pause", "setup_reminder")
 
 
 async def sent_messages(days: int) -> dict:

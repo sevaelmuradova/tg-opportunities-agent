@@ -213,7 +213,8 @@ function render(d) {
     ...Object.entries(sm.by_kind).filter(([, n]) => n).map(([k, n]) => [n, k.replace("_", " ")])
   ].map(([v, l, cls]) => `<div class="card kpi"><div class="v ${cls || ""}">${v}</div><div class="l">${l}</div></div>`).join("");
   const SENT_COLORS = {notification: css("--accent"), scan_summary: css("--saved"), reminder: css("--warn"),
-                       digest: css("--opened"), nudge: css("--silent"), pause: css("--dismissed")};
+                       digest: css("--opened"), nudge: css("--silent"), pause: css("--dismissed"),
+                       setup_reminder: css("--applied")};
   chart("c-sent", {type: "bar", data: {labels: sm.daily.map(r => r.day.slice(5)), datasets: Object.keys(SENT_COLORS).map(k =>
     ({label: k.replace("_", " "), data: sm.daily.map(r => r[k] || 0), backgroundColor: SENT_COLORS[k]}))},
     options: {scales: {x: {stacked: true}, y: {stacked: true}}}});
