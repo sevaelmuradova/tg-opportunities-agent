@@ -255,16 +255,15 @@ def _parse_interests(text: str) -> list[str]:
 
 
 def _parse_age(text: str) -> int:
-    text = text.strip()
-    if not text.isdigit() or not 10 <= int(text) <= 100:
-        raise ValueError("Please send your age as a number, e.g. 17")
-    return int(text)
+    """'17', "I'm 17", '17 yosh' -> 17; ValueError (with the message to show) outside 10-70 or no number."""
+    from matcher import read_age
+    return read_age(text)
 
 
 def _parse_country(text: str) -> str:
-    """The clean country name if one is named in the text, else the text as typed."""
-    from matcher import country_name, find_country
-    return country_name(c) if (c := find_country(text)) else text.strip()
+    """The clean country name; ValueError if no country is recognised (never saved as typed)."""
+    from matcher import read_country
+    return read_country(text)
 
 
 def _parse_english(text: str) -> str:
@@ -308,17 +307,14 @@ async def got_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         await update.message.reply_text("Type the country you live in:", reply_markup=ReplyKeyboardRemove())
         return LOCATION  # the next message is the country
     # The country, read in code from whatever they typed (seen: "sorry, it is uzbekistan" saved as the
-    # country, which the country filter can't read). Not found -> asked once more; the second answer is
-    # kept as typed (a place we don't know shouldn't block setup).
-    from matcher import country_name, find_country
-    if country := find_country(answer):
-        answer = country_name(country)
-    elif not context.user_data.pop("country_retry", False):
-        context.user_data["country_retry"] = True
-        await update.message.reply_text("I didn't recognise that country. Type just its name, e.g. Kazakhstan:",
-                                        reply_markup=ReplyKeyboardRemove())
+    # country, which the country filter can't read). Not recognised -> asked again, as often as needed: a
+    # non-country is never saved (all UN members + Uzbek/Russian spellings + big cities + typos are known).
+    try:
+        answer = _parse_country(answer)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc), reply_markup=ReplyKeyboardMarkup(
+            COUNTRY_KEYBOARD, one_time_keyboard=True, resize_keyboard=True))
         return LOCATION
-    context.user_data.pop("country_retry", None)
     context.user_data["profile"]["location"] = answer
     _remember_answer(update, context, "location")
     await _step(update, 3, "age")
@@ -370,9 +366,15 @@ async def got_english(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     summary = (f"Saved ✓\n\nEducation: {profile.education_level.replace('_', ' ')}\nCountry: {profile.location}\n"
                f"Age: {profile.age}\nInterests: {', '.join(profile.fields_of_interest)}\n"
                f"{', '.join(profile.languages)}")
-    if await db.get_user_channels(user_id):  # redoing /start: channels are already set up
+    if channels := await db.get_user_channels(user_id):  # redoing /start, or channels sent before setup
         await db.record_setup_step(user_id, SETUP_QUESTIONS + 1, "done", finished=True)
-        await update.message.reply_text(f"{summary}\n\n{ALL_SET}", reply_markup=ReplyKeyboardRemove())
+        checking = ""
+        monitor = context.application.bot_data.get("monitor")
+        if existing is None and monitor is not None and SCAN_NEW_CHANNELS:
+            # First setup: those channels were kept while the profile was missing and never scanned.
+            context.application.create_task(_run_backfill(monitor, channels, user_id, context.bot))
+            checking = f"\n\n{checking_line(len(channels))}"
+        await update.message.reply_text(f"{summary}\n\n{ALL_SET}{checking}", reply_markup=ReplyKeyboardRemove())
         return ConversationHandler.END
     await _step(update, SETUP_QUESTIONS + 1, "channels")
     await update.message.reply_text(f"{summary}\n\n{CHANNELS_QUESTION}", reply_markup=ReplyKeyboardRemove())
@@ -384,6 +386,10 @@ CHANNELS_QUESTION = ("Last step: which channels should I watch for you? Send the
 ALL_SET = ("All set ✓ I'll send you the posts from your channels that fit you. Add more anytime by sending a "
            "channel's @username or forwarding one of its posts; /channels lists them. You can also just talk to "
            "me, e.g. \"show me ML internships\" or \"what deadlines do I have?\"")
+
+
+def checking_line(n: int) -> str:
+    return f"🔍 Checking your channel{'' if n == 1 else 's'} for posts that fit you…"
 
 
 async def got_setup_channels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -408,8 +414,7 @@ async def got_setup_channels(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not await db.get_user_channels(user_id):
         await message.reply_text("\n".join(lines) + "\n\nTry another channel.")
         return CHANNELS
-    scanning = (f"\n\n🔍 Checking your channel{'' if len(added) == 1 else 's'} for posts that fit you…"
-                if added and monitor and SCAN_NEW_CHANNELS else "")
+    scanning = (f"\n\n{checking_line(len(added))}" if added and monitor and SCAN_NEW_CHANNELS else "")
     await db.record_setup_step(user_id, SETUP_QUESTIONS + 1, "done", finished=True)
     await message.reply_text("\n".join(lines) + scanning + f"\n\n{ALL_SET}")
     return ConversationHandler.END
@@ -542,12 +547,34 @@ async def _add_channel(context: ContextTypes.DEFAULT_TYPE, user_id: str, usernam
     return "added", f"Now monitoring {channel} ✓ New posts will be checked against your profile."
 
 
+PROFILE_FIRST = "Let's set up your profile first: 5 quick questions, then I can find posts that fit you. Tap /start"
+
+
+async def _has_profile(user_id: str) -> bool:
+    """Setup is mandatory (owner's choice 2027-01-01): without a profile the bot can't match anything, and a
+    chat answer for an empty profile only spends AI calls. Chat and channels wait until /start is done."""
+    return await db.get_user_profile(user_id) is not None
+
+
 async def add_channel_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """User sent '@SomeChannel', a t.me link, or asked to add one."""
     if not _allowed(update, context):
         return
-    _, reply = await _add_channel(context, _uid(update), channel_to_add(update.message.text))
+    user_id = _uid(update)
+    if not await _has_profile(user_id):  # kept, and scanned when setup ends (got_english)
+        status, reply = await _add_channel(context, user_id, channel_to_add(update.message.text), scan=False)
+        await update.message.reply_text(_saved_for_later(status, reply))
+        return
+    _, reply = await _add_channel(context, user_id, channel_to_add(update.message.text))
     await update.message.reply_text(reply)
+
+
+def _saved_for_later(status: str, reply: str) -> str:
+    """A channel sent before the profile exists: kept, checked right after setup."""
+    if status == "refused":
+        return f"{reply}\n\n{PROFILE_FIRST}"
+    channel = m[0] if (m := re.search(r"@\w+", reply)) else "it"
+    return f"Saved {channel} ✓ I'll check it for posts that fit you as soon as your profile is set up. Tap /start"
 
 
 async def forwarded_post_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -562,11 +589,13 @@ async def forwarded_post_msg(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not username:
         await message.reply_text(PRIVATE_CHANNEL)
         return
+    if not await _has_profile(user_id):  # kept, and scanned when setup ends (got_english)
+        status, reply = await _add_channel(context, user_id, username, scan=False)
+        await message.reply_text(_saved_for_later(status, reply))
+        return
     status, reply = await _add_channel(context, user_id, username)
     if status != "already":  # added, or refused (cap, not a channel...): say so as before
         await message.reply_text(reply)
-    if await db.get_user_profile(user_id) is None:
-        return
     try:
         await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
         summary, keyboard, note = await read_forwarded_post(context, user_id, message, f"@{username}")
@@ -1136,6 +1165,9 @@ async def text_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _ask_feedback_mode(message, context, message.text)
         return
     user_id, chat_id = _uid(update), update.effective_chat.id
+    if not await _has_profile(user_id):  # setup is mandatory: no AI answer for an empty profile
+        await message.reply_text(PROFILE_FIRST)
+        return
     if DEBOUNCE_SECONDS <= 0:
         await _answer(context, user_id, chat_id, [message])
         return

@@ -274,9 +274,12 @@ def _apply_change(data: dict, field: str, value: str, mode: str) -> tuple[str | 
         if value.lower() in data[field].lower():
             return None, "already in your goals, nothing added"
         data[field] = f"{data[field].rstrip(' .;')}; {value}"
-    elif field == "location":
-        from matcher import country_name, find_country
-        data[field] = country_name(c) if (c := find_country(value)) else value.strip()
+    elif field in ("location", "age"):  # the same checks as /start: no junk country, no age of 5 or 500
+        from matcher import read_age, read_country
+        try:
+            data[field] = read_country(value) if field == "location" else read_age(value)
+        except ValueError as exc:
+            return f"Not saved: {exc}", None
     elif field == "max_application_fee" and value.lower() in NONE_WORDS:
         data[field] = None
     else:

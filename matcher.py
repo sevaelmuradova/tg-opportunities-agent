@@ -133,7 +133,11 @@ _REGION_ALIASES = {
     "south america": "latin america",
 }
 _COUNTRIES = frozenset().union(*_REGIONS.values()) | _names(
-    "united states, canada, mexico, australia, new zealand, japan, south korea, china, india")
+    "united states, canada, mexico, australia, new zealand, japan, south korea, china, india, "
+    # the rest of the UN members (setup keeps asking until a country is recognised: nobody may get stuck)
+    "antigua and barbuda, bahamas, barbados, belize, dominica, fiji, grenada, guyana, jamaica, kiribati, "
+    "marshall islands, micronesia, nauru, palau, saint kitts and nevis, saint lucia, "
+    "saint vincent and the grenadines, samoa, solomon islands, suriname, tonga, tuvalu, vanuatu")
 _COUNTRY_ALIASES = {
     "us": "united states", "usa": "united states", "u.s.": "united states", "united states of america": "united states",
     "america": "united states", "uk": "united kingdom", "u.k.": "united kingdom", "great britain": "united kingdom",
@@ -222,6 +226,35 @@ _KNOWN_PLACES = sorted(set(_COUNTRIES) | set(_COUNTRY_ALIASES) | set(_CITY_COUNT
 def country_name(country: str) -> str:
     """'south korea' -> 'South Korea' (how the profile stores it)."""
     return " ".join(w if w in ("and", "of", "the") else w[:1].upper() + w[1:] for w in country.split())
+
+
+COUNTRY_RETRY = "I didn't recognise that country. Type just its name in English, e.g. Kazakhstan:"
+
+
+def read_country(text: str) -> str:
+    """The profile's country from any answer ("sorry, it is uzbekistan", "Toshkent", "uzbekisan") as a clean
+    name, or ValueError: a non-country is never saved (seen: a second unrecognised answer was kept as typed,
+    so the country filter couldn't read it). Used by /start, edited answers and update_profile."""
+    if country := find_country(text or ""):
+        return country_name(country)
+    raise ValueError(COUNTRY_RETRY)
+
+
+AGE_MIN, AGE_MAX = 10, 70  # middle school .. working adults
+AGE_NOT_A_NUMBER = "Please type your age as a number, e.g. 17"
+AGE_OUT_OF_RANGE = f"That doesn't look like a real age. Please type your age, e.g. 17 ({AGE_MIN}-{AGE_MAX})."
+
+
+def read_age(text) -> int:
+    """The age from an answer: "17", "I'm 17", "17 years old", "17 yosh", "мне 17" -> 17. ValueError with a
+    message for the user when there's no single number, or it's outside AGE_MIN..AGE_MAX ("5", "100+", "500")."""
+    numbers = re.findall(r"\d+", str(text if text is not None else ""))
+    if len(numbers) != 1:
+        raise ValueError(AGE_NOT_A_NUMBER)
+    age = int(numbers[0])
+    if not AGE_MIN <= age <= AGE_MAX:
+        raise ValueError(AGE_OUT_OF_RANGE)
+    return age
 
 
 def _entry_includes(entry: str, country: str) -> bool | None:

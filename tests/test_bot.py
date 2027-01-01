@@ -133,9 +133,19 @@ async def test_start_flow() -> None:
     ctx3 = make_context()
     ctx3.user_data["profile"] = {}
     await bot.got_location(make_update("Atlantis"), ctx3)
-    check("...a second unknown answer is kept as typed (setup never gets stuck)",
-          await bot.got_location(make_update("Atlantis"), ctx3) == bot.AGE and ctx3.user_data["profile"]["location"] == "Atlantis")
+    again = make_update("banana")
+    check("...a non-country is NEVER saved: asked again as often as needed, with the Uzbekistan/Other buttons",
+          await bot.got_location(again, ctx3) == bot.LOCATION and "location" not in ctx3.user_data["profile"]
+          and "didn't recognise" in again.message.last_reply())
+    check("...so nobody gets stuck: every UN member is known (small island states too) + Uzbek/Russian spellings",
+          all(_m.find_country(c) for c in ("Jamaica", "Fiji", "Samoa", "Saint Lucia", "Tuvalu", "O'zbekiston", "Россия")))
     check("invalid age is asked again", await bot.got_age(make_update("nineteen"), ctx) == bot.AGE)
+    check("age: the number is read from a sentence ('I'm 17', '17 yosh', 'мне 17')",
+          [_m.read_age(t) for t in ("I'm 17", "17 yosh", "мне 17", " 17 ")] == [17] * 4)
+    too = make_update("5")
+    check("age: 5, 100+, 500 and '17 or 18' are refused with a clear message, then asked again",
+          await bot.got_age(too, ctx) == bot.AGE and "real age" in too.message.last_reply()
+          and all([await bot.got_age(make_update(t), ctx) == bot.AGE for t in ("100+", "500", "17 or 18")]))
     check("age -> fields", await bot.got_age(make_update("19"), ctx) == bot.INTERESTS)
     fields = make_update("ML, NLP, entrepreneurship")
     answer_ids = {"location": country.message.message_id}
@@ -235,6 +245,16 @@ async def test_update_profile_modes() -> None:
     check("scalar field still replaced",
           one(await bot.tools.update_profile(USER, field="age", value="20"))["new_value"] == 20)
     await bot.tools.update_profile(USER, field="age", value="19")
+    silly = await bot.tools.update_profile(USER, changes=[{"field": "age", "value": "500"},
+                                                          {"field": "location", "value": "banana land"}])
+    check("chat edits use the setup checks: age 500 and a non-country are refused, nothing saved",
+          not silly["ok"] and all("Not saved" in r["error"] for r in silly["changes"])
+          and (await db.get_user_profile(USER)).age == 19 and (await db.get_user_profile(USER)).location == "Uzbekistan")
+    check("...while 'I'm 20' and 'I moved to Tashkent' are read properly",
+          one(await bot.tools.update_profile(USER, field="age", value="I'm 20"))["new_value"] == 20
+          and one(await bot.tools.update_profile(USER, field="location", value="I moved to Tashkent"))["new_value"]
+          == "Uzbekistan")
+    await bot.tools.update_profile(USER, field="age", value="19")
 
     # Several edits in one message (the real request: fix the language AND remove IELTS from skills).
     await bot.tools.update_profile(USER, field="skills", value="IELTS 8, Python", mode="set")
@@ -305,6 +325,41 @@ async def test_channels() -> None:
     check("Remove button deletes it", await db.get_user_channels(USER) == ["@Invaluable_Hub"])
     await db.remove_channel(USER, "@Invaluable_Hub")
     check("channel message refreshed", remove.callback_query.edit_message_text.await_count == 1)
+
+
+async def test_profile_required() -> None:
+    print("\n===== 2c. setup is mandatory: no chat or scans before a profile =====")
+    newbie = 606060
+
+    def as_newbie(text):
+        update = make_update(text)
+        update.effective_user = SimpleNamespace(id=newbie)
+        update.effective_chat = SimpleNamespace(id=newbie)
+        return update
+    ctx = make_context()
+    hello = as_newbie("show me ML internships")
+    with patch("bot.handle_message", AsyncMock(return_value="x")) as agent:
+        await bot.text_msg(hello, ctx)
+    check("chat without a profile -> 'set up your profile first', no AI call",
+          agent.await_count == 0 and "/start" in hello.message.last_reply())
+    ctx.bot.get_chat.return_value = SimpleNamespace(type="channel", username="EarlyChan")
+    ctx.application.bot_data["monitor"] = SimpleNamespace(watch=AsyncMock())
+    early = as_newbie("@EarlyChan")
+    with patch("bot._run_backfill", AsyncMock()) as scan:
+        await bot.add_channel_msg(early, ctx)
+        check("a channel before the profile -> kept, not scanned yet, told it's checked after /start",
+              await db.get_user_channels(str(newbie)) == ["@EarlyChan"] and scan.await_count == 0
+              and "Saved @EarlyChan" in early.message.last_reply() and "/start" in early.message.last_reply())
+        ctx.user_data["profile"] = {"education_level": "high_school", "location": "Uzbekistan", "age": 16,
+                                    "fields_of_interest": ["biology"]}
+        done = as_newbie("good (IELTS 6+)")
+        state = await bot.got_english(done, ctx)
+        for task in ctx.tasks:
+            await task
+        check("...finishing setup scans that channel right away (one summary), no extra channel question",
+              state == ConversationHandler.END and scan.await_count == 1
+              and scan.await_args.args[1] == ["@EarlyChan"] and "Checking your channel" in done.message.last_reply())
+    await db.delete_user_data(str(newbie))
 
 
 async def test_text_to_agent() -> None:
@@ -3147,6 +3202,7 @@ async def main() -> None:
     await test_start_flow()
     await test_update_profile_modes()
     await test_channels()
+    await test_profile_required()
     await test_text_to_agent()
     opp_id = await seed_opportunity()
     await test_notification(opp_id)
