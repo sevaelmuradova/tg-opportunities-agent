@@ -884,19 +884,57 @@ async def test_eligibility() -> None:
           == "not_eligible")
     check("should_notify: score >= threshold",
           matcher.should_notify({"relevance_score": 70, "eligibility": "eligible", "fit_score": 70}, 60))
-    check("should_notify: unclear + fit 55 (below threshold 60) -> still notified",
-          matcher.should_notify({"relevance_score": 55, "eligibility": "unclear", "fit_score": 55}, 60))
+    check("should_notify: unclear needs a strong fit (80+, or the user's threshold if higher); 55 and 75 stay silent",
+          matcher.should_notify({"relevance_score": 85, "eligibility": "unclear", "fit_score": 85}, 60)
+          and not matcher.should_notify({"relevance_score": 75, "eligibility": "unclear", "fit_score": 75}, 60)
+          and not matcher.should_notify({"relevance_score": 55, "eligibility": "unclear", "fit_score": 55}, 60)
+          and not matcher.should_notify({"relevance_score": 82, "eligibility": "unclear", "fit_score": 82}, 85))
     check("should_notify: unclear but off-topic (fit 40) / not eligible / eligible 55 -> silent",
           not any(matcher.should_notify(m, 60) for m in (
               {"relevance_score": 40, "eligibility": "unclear", "fit_score": 40},
               {"relevance_score": 20, "eligibility": "not_eligible", "fit_score": 90},
               {"relevance_score": 55, "eligibility": "eligible", "fit_score": 55})))
+    # 2027-01-01 accuracy fixes, from the 16 real 'not eligible' dismissals (export_dataset.py patterns)
+    def hf(requirements, levels=(), countries=(), **who):
+        person = bot.UserProfile(**{"location": "Uzbekistan", "age": 17, "education_level": "high school",
+                                    "fields_of_interest": ["biology"], "languages": ["English: good"], **who})
+        post_ = OpportunityData(title="T", type="program", deadline_raw="x", deadline_parsed=date.today() + timedelta(days=30),
+                                eligibility_requirements=requirements, eligible_countries=list(countries),
+                                education_level=list(levels), eligible_fields=[], benefits=[], funding_details=None,
+                                country="online", apply_url="https://x.example", application_fee=None, summary="x",
+                                is_opportunity=True, original_language="en")
+        return " ".join(matcher.hard_filter(post_, person))
+    check("age in code: 'Yosh toifasi: 14-18' rejects a 19-year-old, keeps an 18-year-old",
+          "age_limit" in hf("Yosh toifasi: 14-18, 8–12-sinf o‘quvchilari", age=19)
+          and "age_limit" not in hf("Yosh toifasi: 14-18, 8–12-sinf o‘quvchilari", age=18))
+    check("...'at least 16 … not older than 18' (Yale), 'Возраст: 5–24 года', '18 or older', one year of slack below",
+          "age_limit" in hf("High school students who will be at least 16 years old by summer but not older than 18.", age=19)
+          and "age_limit" in hf("Возраст: 5–24 года. Участие индивидуально", age=25)
+          and "age_limit" in hf("Must be 18 or older", age=16) and "age_limit" not in hf("Must be 18 or older", age=17))
+    check("...scores and years are not ages (IELTS 6.5 - 8.0, GPA 4.5/5.0, Class of 2027)",
+          hf("A-Level: ABB; IELTS: 6.5 - 8.0; GPA of 4.5/5.0; Class of 2027", age=30) == "")
+    check("current enrolment: 'must be a current undergraduate' / '1-2 kurs talabalari' reject school and gap-year users",
+          "current university students" in hf("Must be a current undergraduate in an Asian university")
+          and "current university students" in hf("Bakalavr uchun 12 yillik ta'lim (universitetda 1-2 kurs talabalari)",
+                                                  education_level="gap year")
+          and "current university students" in hf("Students who are either pursuing or have obtained a bachelor’s degree"))
+    check("...but not undergraduates, nor posts that also welcome school pupils, nor scholarships FOR undergraduate study",
+          hf("Must be a current undergraduate", education_level="undergraduate", age=20) == ""
+          and hf("Open to high school students and current undergraduates") == ""
+          and hf("Students applying to undergraduate study at UCL", levels=["undergraduate"]) == ""
+          and hf("Musulmon talabalar uchun") == "")
+    check("country: an old typed location ('Tashkent', 'uzbekisan') is read, so a Kazakhstan-only post is filtered",
+          "country_excluded" in hf("x", countries=["Kazakhstan"], location="Tashkent")
+          and "country_excluded" in hf("x", countries=["Kazakhstan"], location="uzbekisan")
+          and hf("x", countries=["worldwide"], location="Tashkent") == ""
+          and matcher.user_country("chill") is None)
     check("decide: eligible -> highly_relevant / worth_a_look by fit",
           [matcher.decide(f, "eligible", "r")[1] for f in (85, 60, 30)] == ["highly_relevant", "worth_a_look", "not_for_you"])
 
     profile = bot.UserProfile(location="Uzbekistan", age=19, education_level="gap_year", fields_of_interest=["essays"],
                               skills=[], languages=["English"], goals="x")
-    opp = OpportunityData(title="Oxford Essay Prize", type="competition", deadline_raw=None, eligibility_requirements="Ages 14-18",
+    opp = OpportunityData(title="Oxford Essay Prize", type="competition", deadline_raw=None,
+                          eligibility_requirements="For high-school students (grades 9-12)",  # no age: that's now a hard filter
                           deadline_parsed=date.today() + timedelta(days=30),
                           eligible_countries=[], education_level=[], eligible_fields=["writing"], benefits=[],
                           funding_details=None, country="online", apply_url="https://edugrants.uz/scholarships/oxford",

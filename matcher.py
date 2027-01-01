@@ -164,7 +164,15 @@ def _canon_country(name: str) -> str | None:
 
 
 def user_country(location: str) -> str | None:
-    """'Uzbekistan', "O'zbekiston", 'Tashkent, Uzbekistan' -> 'uzbekistan'; a bare city -> None (unknown)."""
+    """'Uzbekistan', "O'zbekiston", 'Tashkent, Uzbekistan' -> 'uzbekistan'; also what setup recognises
+    (find_country: cities, sentences, typos), because profiles saved before country recognition still hold
+    the typed answer ("Tashkent", "sorry, it is uzbekistan", "uzbekisan"): as unknown, every
+    country-restricted post reached them (seen: a Kazakhstan-only scholarship). None = unknown."""
+    return _named_country(location) or (find_country(location) if location and location.strip() else None)
+
+
+def _named_country(location: str) -> str | None:
+    """Strict: the whole answer, or one comma-separated part of it, is a country name."""
     cleaned = _clean_country(location)
     if country := _canon_country(cleaned):
         return country
@@ -194,7 +202,7 @@ def find_country(text: str) -> str | None:
             phrase = " ".join(words[i:i + size])
             if country := _canon_country(phrase) or _CITY_COUNTRY.get(phrase):
                 return country
-    if country := user_country(text):
+    if country := _named_country(text):
         return country
     # Typos ("uzbeksitan", "uzbekisan", "kazakstan", "tashkant"): closest known name, strict for short
     # words so ordinary words don't turn into countries ("chill" -> Chile, "sorry" -> Syria).
@@ -276,6 +284,83 @@ def requires_degree(opp: OpportunityData) -> bool:
     return bool(_DEGREE_REQUIRED.search(opp.eligibility_requirements or ""))
 
 
+# Current university enrolment stated as a rule (seen 2027-01-01: "must be a current undergraduate",
+# "universitetda 1-2 kurs talabalari" sent to school/gap-year users as "unclear"). NOT a degree programme's
+# level: a scholarship FOR undergraduate study is for school leavers.
+_ENROLMENT_REQUIRED = re.compile(
+    r"current(?:ly)?\s+(?:an?\s+)?(?:enrolled|undergraduates?|university\s+students?|college\s+students?"
+    r"|bachelor'?s?\s+students?|master'?s?\s+students?|degree\s+students?|students?\s+(?:at|of|in)\s+(?:a\s+)?(?:university|college))"
+    r"|enrolled\s+(?:full[- ]time\s+)?(?:in|at)\s+(?:an?\s+)?(?:accredited\s+)?(?:university|college|bachelor|master|undergraduate|degree)"
+    r"|pursuing\s+(?:or\s+(?:have\s+|has\s+)?(?:obtained|completed|hold(?:ing)?)\s+)?(?:an?\s+|their\s+)?(?:bachelor|master|undergraduate|university|phd|degree)"
+    r"|(?:1st|2nd|3rd|4th|first|second|third|fourth)[- ]year\s+(?:undergraduate|university|bachelor'?s?|college)\s+students?"
+    r"|university\s+students\s+only|only\s+(?:for\s+)?university\s+students"
+    r"|\d(?:\s*[-–]\s*\d)?\s*-?\s*kurs\s+talaba|(?:otm|universitet\w*|bakalavr\w*|magistratura\w*|oliy\s+ta'lim\s+muassasa\w*)\s+talaba"
+    r"|студент\w*\s+(?:вуз|университет|бакалавриат|магистратур|\d(?:\s*[-–]\s*\d)?\s*курс)|\d(?:\s*[-–]\s*\d)?\s*курс\w*\s+(?:бакалавр|вуз|университет)",
+    re.I)
+# ... unless the same rules also welcome school pupils / gap-year people ("high school students and current
+# undergraduates").
+_SCHOOL_WELCOME = re.compile(
+    r"high[- ]school|secondary\s+school|school\s+(?:students?|pupils?|leavers?|graduates?)|grade\s*\d|gap[- ]year|incoming"
+    r"|prospective|applicants?\s+to\s+(?:a\s+)?(?:university|bachelor|undergraduate)|maktab|o'quvchi|abituriyent|sinf"
+    r"|школ|абитуриент|класс", re.I)
+
+
+def requires_enrolment(opp: OpportunityData) -> bool:
+    """The rules require being a university student NOW, and don't also welcome school pupils."""
+    levels = set(opp.education_level)
+    if levels & {"high school", "gap-year", "anyone"}:
+        return False
+    text = _normalize(opp.eligibility_requirements or "")
+    return bool(_ENROLMENT_REQUIRED.search(text)) and not _SCHOOL_WELCOME.search(text)
+
+
+_AGE_UNIT = r"(?:years?|yrs?|y\.?o\.?|yosh\w*|лет|год\w*)"
+_AGE_WORD = r"(?:ages?|aged|age\s+(?:range|limit|group|category)|yosh(?:\s+toifasi|\s+chegarasi)?|возраст\w*)"
+_AGE_RANGE = (re.compile(r"(?<!\d)(\d{1,2})\s*(?:-|–|—|to|dan|до)\s*(\d{1,2})\s*" + _AGE_UNIT, re.I),
+              re.compile(_AGE_WORD + r"\s*:?\s*(?:between\s*|from\s*|от\s*)?(\d{1,2})\s*(?:-|–|—|to|and|до)\s*(\d{1,2})(?!\d)", re.I),
+              re.compile(r"от\s*(\d{1,2})\s*до\s*(\d{1,2})\s*лет", re.I))
+_AGE_MAX = ((re.compile(r"\b(?:under|below|younger than)\s*(?:the age of\s*)?(\d{1,2})", re.I), -1),
+            (re.compile(r"\b(?:up to|not older than|no older than|not over|maximum age(?: of)?|max\.? age)\s*(?:the age of\s*)?(\d{1,2})", re.I), 0),
+            (re.compile(r"(\d{1,2})\s*yosh(?:gacha| ?dan kichik| ?dan oshmagan)", re.I), 0),
+            (re.compile(r"(?:до|не старше)\s*(\d{1,2})\s*(?:лет|года)", re.I), 0))
+_AGE_MIN = ((re.compile(r"(?<![\d.])(\d{1,2})\s*\+(?!\d)"), 0),
+            (re.compile(r"(?<!not )(?<!no )\b(?:over|older than)\s*(\d{1,2})", re.I), 1),
+            (re.compile(r"\b(?:at least|minimum age(?: of)?|min\.? age)\s*(?:the age of\s*)?(\d{1,2})", re.I), 0),
+            (re.compile(r"(?<![\d.])(\d{1,2})\s*(?:years?\s*(?:old\s*)?)?(?:or|and)\s+(?:older|above|over)", re.I), 0),
+            (re.compile(r"(\d{1,2})\s*yosh(?:dan| ?dan katta)(?!\s*\d)", re.I), 0),
+            (re.compile(r"(?:от|старше)\s*(\d{1,2})\s*(?:лет|года)", re.I), 0))
+
+
+def age_limits(text: str) -> tuple[int | None, int | None]:
+    """(min, max) age stated in the text, or None where not stated, in code (en / uz / ru). A range may
+    start at 5 ("Возраст: 5–24 года"); single limits only count between 10 and 40 (not years or scores)."""
+    text = _normalize(text or "")
+    for rx in _AGE_RANGE:
+        for m in rx.finditer(text):
+            low, high = int(m[1]), int(m[2])
+            if 5 <= low <= high <= 40 and high >= 10:
+                return low, high
+    ok = lambda n: 10 <= n <= 40
+    low = next((int(m[1]) + d for rx, d in _AGE_MIN if (m := rx.search(text)) and ok(int(m[1]))), None)
+    high = next((int(m[1]) + d for rx, d in _AGE_MAX if (m := rx.search(text)) and ok(int(m[1]))), None)
+    if low is not None and high is not None and low > high:
+        return None, None  # contradictory reading: judge nothing
+    return low, high
+
+
+def outside_age(age: int | None, text: str) -> str | None:
+    """Why the user's age is clearly outside the stated limits, or None. One year of slack below the
+    minimum (they may turn that age by the programme), none above the maximum."""
+    if not age:
+        return None
+    low, high = age_limits(text)
+    if high is not None and age > high:
+        return f"age limit up to {high}"
+    if low is not None and age < low - 1:
+        return f"minimum age {low}"
+    return None
+
+
 def education_key(level: str) -> str:
     """'Gap year' / 'gap-year' / 'gap_year' -> 'gap_year'."""
     return re.sub(r"[\s\-]+", "_", level.strip().lower())
@@ -314,6 +399,13 @@ def hard_filter(opp: OpportunityData, profile: UserProfile, today: date | None =
     requirements = _normalize(opp.eligibility_requirements or "")
     if level in NOT_ENROLLED_LEVELS and (proof := next((p for p in _ENROLLMENT_PROOF if p in requirements), None)):
         failures.append(f"education_hard_reject: requires proof of university enrollment ('{proof}'), you're {level}")
+    elif level in NO_DEGREE_LEVELS and requires_enrolment(opp):
+        failures.append(f"education_hard_reject: only for current university students, you're {level.replace('_', ' ')}")
+
+    # Age limits stated in the rules, read in code (seen: 14-18 / 15-18 programmes judged "eligible" and
+    # dismissed as "not eligible"). Only the extracted requirements: the raw post has too many other numbers.
+    if why := outside_age(profile.age, opp.eligibility_requirements or ""):
+        failures.append(f"age_limit: {why}, you're {profile.age}")
 
     return failures
 
@@ -404,12 +496,13 @@ def post_verdict(score: "LLMScore", profile: UserProfile, opp: OpportunityData |
 
 
 def should_notify(match: dict, threshold: int) -> bool:
-    """Score >= threshold, OR it fits (fit >= FIT_MIN) and eligibility is unclear: the user should see
-    those and decide (email the organisers / check the rules) instead of the bot silently dropping them."""
+    """Eligible: score >= threshold. Eligibility unclear: only a strong fit (fit >= HIGH_FIT), whatever the
+    threshold (owner's choice 2027-01-01: unclear posts were saved 15% vs 30% for eligible, and the
+    weaker ones had no rules to go on at all). They stay findable in chat."""
+    if match.get("eligibility") == "unclear":
+        return (match.get("fit_score") or match.get("relevance_score") or 0) >= max(HIGH_FIT, threshold)
     score = match.get("relevance_score")
-    if score is not None and score >= threshold:
-        return True
-    return match.get("eligibility") == "unclear" and (match.get("fit_score") or 0) >= FIT_MIN
+    return score is not None and score >= threshold
 
 
 def decide(fit: int, eligibility: str, reason: str) -> tuple[int, MatchAction, str | None]:

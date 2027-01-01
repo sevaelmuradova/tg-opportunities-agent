@@ -4,7 +4,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]  # the bot's modules + scripts/ (tests import eval_run)
 import asyncio
-from datetime import date
+from datetime import date, timedelta
 
 from matcher import hard_filter, match_opportunity, user_country
 from models import MatchResult, OpportunityData
@@ -115,8 +115,11 @@ HIGH_SCHOOL_ONLY = make_opp(
 )
 # The real post the owner labelled (stored as #53): the eligibility is on the official page.
 OXFORD = make_opp(
-    title="The Oxford Essay Prize", type="competition", deadline_raw=None, deadline_parsed=None,
-    eligibility_requirements="Yosh toifasi: 14-18", eligible_countries=["worldwide"],
+    title="The Oxford Essay Prize", type="competition", deadline_raw="in 60 days",
+    deadline_parsed=date.today() + timedelta(days=60),  # a post with no deadline is now filtered (2026-12-29)
+    # the age rule only on the official page (as a post often leaves it out): this case tests the page check;
+    # a stated "Yosh toifasi: 14-18" is now a hard filter in code
+    eligibility_requirements=None, eligible_countries=["worldwide"],
     eligible_fields=["essay writing", "interdisciplinary"], benefits=["£9,000+ prizes", "scholarships"],
     apply_url="https://edugrants.uz/scholarships/the-oxford-essay-prize-2027", original_language="uz",
     summary="The Oxford Essay Prize 14-18 yoshdagi o'quvchilarni esse yozishga chorlaydi. Onlayn, barcha davlatlar uchun ochiq.",
@@ -158,10 +161,10 @@ CASES = [
         ("low because of FIT (fit < 50)", lambda r: (r.fit_score or 0) < 50),
     ]),
     ("6b. great fit, outside the age range (14-18)", AGE_EXCLUDED, [
-        ("fit stays high (>= 70)", lambda r: (r.fit_score or 0) >= 70),
-        ("eligibility not_eligible, reason mentions age", lambda r: r.eligibility == "not_eligible"
-         and any(w in (r.eligibility_reason or "") for w in ("18", "age"))),
-        ("final score capped (<= 20) -> no notification", lambda r: (r.relevance_score or 0) <= 20),
+        # since 2027-01-01 the stated age range is checked in code (hard filter), before any Gemini call
+        ("rejected in code by the age limit", lambda r: not r.passed_hard_filters
+         and any(f.startswith("age_limit") for f in r.filter_failures)),
+        ("no notification", lambda r: (r.relevance_score or 0) <= 20 and r.action == "not_for_you"),
     ]),
     ("6c. great fit, 'for high-school students' (gap year?)", HIGH_SCHOOL_ONLY, [
         ("fit stays high (>= 70)", lambda r: (r.fit_score or 0) >= 70),
@@ -186,7 +189,9 @@ def per_user_filter_checks() -> list[tuple[str, bool]]:
         ("Kazakhstan-only: kept for a user in Kazakhstan", fails(kz_only, location="Kazakhstan") == []),
         ("EU-only: rejected for Uzbekistan, kept for Germany",
          fails(eu_only, location="Uzbekistan") == ["country_excluded"] and fails(eu_only, location="Germany") == []),
-        ("unknown location (a city) -> never country-rejected", fails(eu_only, location="Tashkent") == []),
+        ("a city the bot knows counts as its country ('Tashkent' -> Uzbekistan -> EU-only rejected)",
+         fails(eu_only, location="Tashkent") == ["country_excluded"]),
+        ("unknown location (a place it can't place) -> never country-rejected", fails(eu_only, location="Springfield") == []),
         ("proof of enrollment: rejected for gap year", fails(enrolled_only) == ["education_hard_reject"]),
         ("proof of enrollment: kept for an undergraduate",
          fails(enrolled_only, education_level="undergraduate") == []),

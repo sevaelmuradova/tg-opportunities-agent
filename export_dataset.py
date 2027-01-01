@@ -214,23 +214,8 @@ async def accuracy_data(days: int = 90) -> dict:
 # Prints NO user data (no age, country, fields, user number, nor the bot's written reason, which can
 # quote the person): only the post's public rules and yes/no answers computed on the server.
 
-_AGE_UNIT = r"(?:years?|yrs?|y\.?o\.?|yosh\w*|лет|год\w*)"
-_AGE_RANGE = (re.compile(r"(?<!\d)(\d{1,2})\s*(?:-|–|—|to|dan|до)\s*(\d{1,2})\s*" + _AGE_UNIT, re.I),
-              re.compile(r"\bage[sd]?\s*(?:between\s*)?(\d{1,2})\s*(?:-|–|—|to|and)\s*(\d{1,2})", re.I),
-              re.compile(r"от\s*(\d{1,2})\s*до\s*(\d{1,2})\s*лет", re.I))
-_AGE_MAX = ((re.compile(r"\b(?:under|below|younger than)\s*(?:the age of\s*)?(\d{1,2})", re.I), -1),
-            (re.compile(r"\b(?:up to|not older than|no older than|maximum age(?: of)?|max\.? age)\s*(\d{1,2})", re.I), 0),
-            (re.compile(r"(\d{1,2})\s*yosh(?:gacha| ?dan kichik)", re.I), 0),
-            (re.compile(r"до\s*(\d{1,2})\s*лет", re.I), 0))
-_AGE_MIN = ((re.compile(r"(?<![\d.])(\d{1,2})\s*\+(?!\d)"), 0),
-            (re.compile(r"\b(?:over|older than)\s*(\d{1,2})", re.I), 1),
-            (re.compile(r"\b(?:at least|minimum age(?: of)?|min\.? age)\s*(\d{1,2})", re.I), 0),
-            (re.compile(r"(\d{1,2})\s*yosh(?:dan| ?dan katta)", re.I), 0),
-            (re.compile(r"(?:от|старше)\s*(\d{1,2})\s*лет", re.I), 0))
 _GRADES = re.compile(r"\bgrades?\s*\d|\d{1,2}\s*(?:-|–)\s*\d{1,2}\s*(?:th\s*)?(?:grade|sinf|класс)|\bhigh school students?\b"
                      r"|maktab o['‘’`]?quvchi|школьник|старшеклассник", re.I)
-_ENROLLED = re.compile(r"currently enrolled|current(?:ly)? (?:a )?(?:university |undergraduate |graduate )?students?"
-                       r"|enrolled (?:in|at)|full[- ]time students?|talaba|студент", re.I)
 _NATIONALITY = re.compile(r"citizens?(?:hip)?\b|nationals?\b|nationality|residents?\b|passport|fuqaro|гражданств|гражданин|резидент", re.I)
 _LANGUAGE = re.compile(r"ielts|toefl|duolingo|cefr|\b[bc][12]\b|english proficiency|fluent in|proficiency in|language certificate"
                        r"|til sertifikat|знание (?:английского|языка)", re.I)
@@ -238,20 +223,10 @@ _USER_LEVEL_TO_POST = {"high_school": "high school", "gap_year": "gap-year", "un
                        "masters": "masters", "phd": "phd"}
 
 
-def age_limits(text: str) -> tuple[int | None, int | None]:
-    """(min, max) age stated in the text, or None where not stated. Only 10-40 count (not years or scores)."""
-    ok = lambda n: 10 <= n <= 40
-    for rx in _AGE_RANGE:
-        if (m := rx.search(text)) and ok(int(m[1])) and ok(int(m[2])) and int(m[1]) <= int(m[2]):
-            return int(m[1]), int(m[2])
-    low = next((int(m[1]) + d for rx, d in _AGE_MIN if (m := rx.search(text)) and ok(int(m[1]))), None)
-    high = next((int(m[1]) + d for rx, d in _AGE_MAX if (m := rx.search(text)) and ok(int(m[1]))), None)
-    return low, high
-
-
 def rule_checks(r: dict) -> dict:
     """The post's rules vs this user's profile -> short yes/no answers (no profile values in them)."""
-    from matcher import NO_DEGREE_LEVELS, _entry_includes, education_key, requires_degree, user_country
+    from matcher import (NO_DEGREE_LEVELS, _entry_includes, age_limits, education_key, requires_degree,
+                         requires_enrolment, user_country)
     from models import OpportunityData
     profile, req = r["_profile"], r["_requirements"]
     text = f"{req}\n{r['_raw']}"
@@ -277,11 +252,12 @@ def rule_checks(r: dict) -> dict:
         out["education levels"] = "not limited"
     if _GRADES.search(text):
         out["school grades/pupils only"] = "yes · user at school: " + ("yes" if level in ("middle_school", "high_school") else "NO")
-    if _ENROLLED.search(req):
+    opp = OpportunityData.model_construct(education_level=r["_levels"], eligibility_requirements=req)
+    if requires_enrolment(opp):
         out["needs current university enrolment"] = "yes · user enrolled: " + (
             "yes" if level in ("undergraduate", "masters", "phd") else "NO")
     try:
-        degree = requires_degree(OpportunityData.model_construct(education_level=r["_levels"], eligibility_requirements=req))
+        degree = requires_degree(opp)
     except Exception:
         degree = False
     if degree:
