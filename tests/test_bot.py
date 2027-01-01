@@ -2918,6 +2918,25 @@ async def test_dashboard() -> None:
           places == {"Uzbekistan": 3, "Kazakhstan": 1, "not recognised: chill": 1, "not given": 1}
           and "countries" in data)
 
+    import contextlib, io
+    import export_dataset
+    case = {"label": "wrong_eligibility", "opportunity": 7, "title": "Youth Science Camp", "type": "program",
+            "channel": "@EduGrandsUz", "fit_score": 85, "eligibility": "eligible", "eligibility_from_page": False,
+            "_profile": {"age": 23, "location": "Samarkand, Uzbekistan", "education_level": "gap year",
+                         "fields_of_interest": ["Secret Field"], "languages": ["English: basic"]},
+            "_raw": "", "_countries": ["Kazakhstan"], "_levels": ["high school"],
+            "_requirements": "Open to students aged 14-18, Kazakhstan citizens only, currently enrolled in school. IELTS 6.0"}
+    checks = export_dataset.rule_checks(case)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        export_dataset.print_patterns([case], "wrong_eligibility")
+    printed = buf.getvalue()
+    check("patterns: the rules the user fails are found in code (age, level, country, English)",
+          checks["age limit"].endswith("NO") and checks["education levels"].endswith("NO")
+          and checks["countries listed"].endswith("NO") and checks["language test/level in text"].endswith("NO"))
+    check("...and the output has NO user data: no age, city/country, fields or user number",
+          not any(x in printed for x in ("23", "Samarkand", "Uzbekistan", "Secret Field", "gap", "user 1")))
+
     async def get(path, host="localhost:8080", method="GET"):
         return await dashboard.handle_request(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
     page, api, evil = await get("/"), await get("/api/data?days=7"), await get("/api/data", host="evil.example")

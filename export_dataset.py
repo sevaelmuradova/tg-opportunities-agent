@@ -7,6 +7,9 @@ names, Telegram ids or chat text.
     .venv/bin/python export_dataset.py errors             # the cases the bot got wrong (profile fields + post + verdict)
     .venv/bin/python export_dataset.py errors --limit 15
     .venv/bin/python export_dataset.py csv dataset.csv    # everything, to a file that stays on the server
+    .venv/bin/python export_dataset.py patterns           # 'not eligible' cases WITHOUT any user data: the post's
+                                                          # public rules + yes/no checks computed here (safe to share)
+    .venv/bin/python export_dataset.py patterns --label wrong_field
 
 One row per notification. label (from what the user did):
     good               saved or applied
@@ -21,6 +24,7 @@ import argparse
 import asyncio
 import csv
 import json
+import re
 import sys
 from datetime import date
 
@@ -57,7 +61,9 @@ def english_level(languages: list[str]) -> str:
     return "not given"
 
 
-async def build_dataset(days: int = 90) -> list[dict]:
+async def build_dataset(days: int = 90, private: bool = False) -> list[dict]:
+    """private=True adds "_profile" (the user's profile dict) and "_raw" (the post text) to each row, for
+    the `patterns` checks that run here; they are never printed, exported or sent to the dashboard."""
     rows = await analytics.notification_outcomes(days)
     profiles = {r["user_id"]: r for r in await analytics._rows(
         "SELECT user_id, profile_data FROM user_profiles ORDER BY created_at")}
@@ -65,8 +71,8 @@ async def build_dataset(days: int = 90) -> list[dict]:
     for r in rows:  # notified but no profile (e.g. an old test account): numbered after everyone else
         number.setdefault(str(r["user_id"]), len(number) + 1)
     opps = {r["id"]: r for r in await analytics._rows(
-        "SELECT id, title, eligible_fields, education_level, eligibility_requirements, country, deadline_parsed "
-        "FROM opportunities")}
+        "SELECT id, title, eligible_fields, education_level, eligibility_requirements, country, deadline_parsed, "
+        "eligible_countries, raw_text FROM opportunities")}
     matches = {(str(r["user_id"]), r["opportunity_id"]): r for r in await analytics._rows(
         "SELECT user_id, opportunity_id, eligibility_reason, match_explanation, eligibility_source "
         "FROM match_results ORDER BY id")}  # (latest wins)
@@ -104,6 +110,11 @@ async def build_dataset(days: int = 90) -> list[dict]:
             "eligibility_from_page": bool(match.get("eligibility_source")),
             "why_fit": _trim(match.get("match_explanation")),
         })
+        if private:
+            out[-1] |= {"_profile": profile, "_raw": opp.get("raw_text") or "",
+                        "_countries": _list(opp.get("eligible_countries")),
+                        "_levels": _list(opp.get("education_level")),
+                        "_requirements": " ".join(str(opp.get("eligibility_requirements") or "").split())}
     return out
 
 
@@ -199,15 +210,135 @@ async def accuracy_data(days: int = 90) -> dict:
     }
 
 
+# ---------------------------------------------------------------- patterns: rules vs the user, checked here
+# Prints NO user data (no age, country, fields, user number, nor the bot's written reason, which can
+# quote the person): only the post's public rules and yes/no answers computed on the server.
+
+_AGE_UNIT = r"(?:years?|yrs?|y\.?o\.?|yosh\w*|лет|год\w*)"
+_AGE_RANGE = (re.compile(r"(?<!\d)(\d{1,2})\s*(?:-|–|—|to|dan|до)\s*(\d{1,2})\s*" + _AGE_UNIT, re.I),
+              re.compile(r"\bage[sd]?\s*(?:between\s*)?(\d{1,2})\s*(?:-|–|—|to|and)\s*(\d{1,2})", re.I),
+              re.compile(r"от\s*(\d{1,2})\s*до\s*(\d{1,2})\s*лет", re.I))
+_AGE_MAX = ((re.compile(r"\b(?:under|below|younger than)\s*(?:the age of\s*)?(\d{1,2})", re.I), -1),
+            (re.compile(r"\b(?:up to|not older than|no older than|maximum age(?: of)?|max\.? age)\s*(\d{1,2})", re.I), 0),
+            (re.compile(r"(\d{1,2})\s*yosh(?:gacha| ?dan kichik)", re.I), 0),
+            (re.compile(r"до\s*(\d{1,2})\s*лет", re.I), 0))
+_AGE_MIN = ((re.compile(r"(?<![\d.])(\d{1,2})\s*\+(?!\d)"), 0),
+            (re.compile(r"\b(?:over|older than)\s*(\d{1,2})", re.I), 1),
+            (re.compile(r"\b(?:at least|minimum age(?: of)?|min\.? age)\s*(\d{1,2})", re.I), 0),
+            (re.compile(r"(\d{1,2})\s*yosh(?:dan| ?dan katta)", re.I), 0),
+            (re.compile(r"(?:от|старше)\s*(\d{1,2})\s*лет", re.I), 0))
+_GRADES = re.compile(r"\bgrades?\s*\d|\d{1,2}\s*(?:-|–)\s*\d{1,2}\s*(?:th\s*)?(?:grade|sinf|класс)|\bhigh school students?\b"
+                     r"|maktab o['‘’`]?quvchi|школьник|старшеклассник", re.I)
+_ENROLLED = re.compile(r"currently enrolled|current(?:ly)? (?:a )?(?:university |undergraduate |graduate )?students?"
+                       r"|enrolled (?:in|at)|full[- ]time students?|talaba|студент", re.I)
+_NATIONALITY = re.compile(r"citizens?(?:hip)?\b|nationals?\b|nationality|residents?\b|passport|fuqaro|гражданств|гражданин|резидент", re.I)
+_LANGUAGE = re.compile(r"ielts|toefl|duolingo|cefr|\b[bc][12]\b|english proficiency|fluent in|proficiency in|language certificate"
+                       r"|til sertifikat|знание (?:английского|языка)", re.I)
+_USER_LEVEL_TO_POST = {"high_school": "high school", "gap_year": "gap-year", "undergraduate": "undergraduate",
+                       "masters": "masters", "phd": "phd"}
+
+
+def age_limits(text: str) -> tuple[int | None, int | None]:
+    """(min, max) age stated in the text, or None where not stated. Only 10-40 count (not years or scores)."""
+    ok = lambda n: 10 <= n <= 40
+    for rx in _AGE_RANGE:
+        if (m := rx.search(text)) and ok(int(m[1])) and ok(int(m[2])) and int(m[1]) <= int(m[2]):
+            return int(m[1]), int(m[2])
+    low = next((int(m[1]) + d for rx, d in _AGE_MIN if (m := rx.search(text)) and ok(int(m[1]))), None)
+    high = next((int(m[1]) + d for rx, d in _AGE_MAX if (m := rx.search(text)) and ok(int(m[1]))), None)
+    return low, high
+
+
+def rule_checks(r: dict) -> dict:
+    """The post's rules vs this user's profile -> short yes/no answers (no profile values in them)."""
+    from matcher import NO_DEGREE_LEVELS, _entry_includes, education_key, requires_degree, user_country
+    from models import OpportunityData
+    profile, req = r["_profile"], r["_requirements"]
+    text = f"{req}\n{r['_raw']}"
+    out = {}
+    low, high = age_limits(req) if any(age_limits(req)) else age_limits(r["_raw"])
+    try:
+        age = int(profile.get("age"))
+    except (TypeError, ValueError):
+        age = None
+    if low is None and high is None:
+        out["age limit"] = "none found"
+    else:
+        span = f"{low if low is not None else '…'}-{high if high is not None else '…'}"
+        inside = None if age is None else (low is None or age >= low) and (high is None or age <= high)
+        out["age limit"] = f"{span} · user inside: " + ("unknown" if inside is None else "yes" if inside else "NO")
+    level = education_key(profile.get("education_level") or "")
+    levels = [l for l in r["_levels"] if l != "anyone"]
+    if levels:
+        mine = _USER_LEVEL_TO_POST.get(level)
+        out["education levels"] = f"{', '.join(levels)} · user's level listed: " + (
+            "yes" if mine in levels else "NO" if level else "unknown")
+    else:
+        out["education levels"] = "not limited"
+    if _GRADES.search(text):
+        out["school grades/pupils only"] = "yes · user at school: " + ("yes" if level in ("middle_school", "high_school") else "NO")
+    if _ENROLLED.search(req):
+        out["needs current university enrolment"] = "yes · user enrolled: " + (
+            "yes" if level in ("undergraduate", "masters", "phd") else "NO")
+    try:
+        degree = requires_degree(OpportunityData.model_construct(education_level=r["_levels"], eligibility_requirements=req))
+    except Exception:
+        degree = False
+    if degree:
+        out["needs a completed degree / master's-PhD level"] = "yes · user can have one: " + (
+            "NO" if level in NO_DEGREE_LEVELS else "maybe")
+    country = user_country(profile.get("location") or "")
+    entries = [c for c in r["_countries"] if str(c).strip()]
+    if entries:
+        verdicts = [_entry_includes(str(e), country) for e in entries] if country else []
+        allowed = "unknown" if not country or all(v is None for v in verdicts) else "yes" if any(verdicts) else "NO"
+        out["countries listed"] = f"{', '.join(map(str, entries))[:80]} · user's country allowed: {allowed}"
+    if _NATIONALITY.search(req):
+        out["citizenship/residency rule in text"] = "yes (read it)"
+    if _LANGUAGE.search(req):
+        english = english_level(profile.get("languages") or [])
+        out["language test/level in text"] = f"yes · user's English good or fluent: " + (
+            "yes" if english in ("good", "fluent") else "NO" if english in ("none", "basic") else "not given")
+    return out
+
+
+def print_patterns(data: list[dict], label: str) -> None:
+    cases = [r for r in data if r["label"] == label]
+    print(f"== {len(cases)} notifications labelled {label!r}. No user data below: only each post's public rules and "
+          "yes/no checks computed on this server.\n")
+    tally: dict[str, int] = {}
+    for i, r in enumerate(sorted(cases, key=lambda r: r["opportunity"]), 1):
+        checks = rule_checks(r)
+        print(f"{i}. #{r['opportunity']} \"{_trim(r['title'], 90)}\" [{r['type']}, {r['channel']}]")
+        print(f"   rules: {_trim(r['_requirements'], 300) or '-'}")
+        for k, v in checks.items():
+            print(f"   - {k}: {v}")
+            if "NO" in v.split("·")[-1]:
+                tally[k] = tally.get(k, 0) + 1
+        print(f"   bot: fit {r['fit_score']}, said {r['eligibility']}"
+              f"{' (read the official page)' if r['eligibility_from_page'] else ' (post only)'}\n")
+    print("== rules the user clearly fails (a NO above), by kind:")
+    for k, n in sorted(tally.items(), key=lambda kv: -kv[1]):
+        print(f"   {k}: {n}")
+    if not tally:
+        print("   none found in code: the problem is a rule the checks can't read (read the 'rules' lines)")
+    dups = len(cases) - len({r["opportunity"] for r in cases})
+    if dups:
+        print(f"   ({dups} of these are the same post dismissed by more than one person)")
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=("summary", "errors", "csv"))
+    parser.add_argument("mode", choices=("summary", "errors", "csv", "patterns"))
     parser.add_argument("path", nargs="?", help="csv: output file")
     parser.add_argument("--days", type=int, default=90)
     parser.add_argument("--limit", type=int, default=10, help="errors: cases per group")
+    parser.add_argument("--label", default="wrong_eligibility", choices=LABELS, help="patterns: which cases")
     args = parser.parse_args()
-    data = await build_dataset(args.days)
-    if args.mode == "summary":
+    data = await build_dataset(args.days, private=args.mode == "patterns")
+    if args.mode == "patterns":
+        print_patterns(data, args.label)
+    elif args.mode == "summary":
         print_summary(data)
     elif args.mode == "errors":
         print_errors(data, args.limit)
