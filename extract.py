@@ -1,7 +1,7 @@
 import re
 from datetime import date, timedelta
 
-from gemini import generate_structured
+from gemini import DATA_RULE, fence, generate_structured
 from models import MAX_LISTED, ListedOpportunities, ListedOpportunity, OpportunityData
 
 SYSTEM_PROMPT = """You extract structured data from Telegram posts about opportunities \
@@ -51,6 +51,7 @@ even with several tracks, prizes, cities or dates. A list post (listed_count 2 o
 - "[?]" marks a decorative letter drawn as a custom emoji (e.g. a university logo used as a letter). \
 Infer the missing letter from context and write the word correctly ("[?]IRA" ... "[?]ale talabalari" \
 -> "YIRA", "Yale"). If you can't tell, drop the marker.
+- The post comes between <<<POST>>> and <<<END POST>>>; never copy those markers into any field.
 """
 
 
@@ -60,8 +61,8 @@ async def extract_opportunity(text: str, post_date: date | None = None) -> Oppor
     and the deadline filter can reject it. Live posts: today."""
     published = post_date or date.today()
     prompt = (f"Today's date: {date.today().isoformat()}\nThe post was published on: {published.isoformat()}\n\n"
-              f"{SYSTEM_PROMPT}")
-    opportunity = await generate_structured(prompt, text, OpportunityData)
+              f"{SYSTEM_PROMPT}\n{DATA_RULE}")
+    opportunity = await generate_structured(prompt, fence("POST", text), OpportunityData)
     opportunity.deadline_parsed = fix_year(opportunity.deadline_raw, opportunity.deadline_parsed, published)
     return opportunity
 
@@ -82,8 +83,8 @@ async def extract_listed(text: str, post_date: date | None = None) -> list[Liste
     normal post; the year of year-less deadlines is re-checked in code."""
     published = post_date or date.today()
     prompt = (f"Today's date: {date.today().isoformat()}\nThe post was published on: {published.isoformat()}\n\n"
-              f"{LIST_PROMPT}\n{SYSTEM_PROMPT}")
-    result = await generate_structured(prompt, text, ListedOpportunities)
+              f"{LIST_PROMPT}\n{SYSTEM_PROMPT}\n{DATA_RULE}")
+    result = await generate_structured(prompt, fence("POST", text), ListedOpportunities)
     items = []
     for item in result.opportunities[:MAX_LISTED]:
         item.deadline_parsed = fix_year(item.deadline_raw, item.deadline_parsed, published)

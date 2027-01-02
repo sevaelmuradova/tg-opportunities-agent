@@ -13,7 +13,7 @@ import db
 import matcher
 import pause
 import semantic
-from models import UserProfile
+from models import MAX_GOALS_CHARS, MAX_ITEM_CHARS, MAX_LIST_ITEMS, UserProfile
 
 logger = logging.getLogger(__name__)
 _date = date  # set_reminder has a parameter named `date`, which hides the class inside it
@@ -249,10 +249,28 @@ def _items(value: str) -> list[str]:
     return [item.strip() for item in re.split(r"[,;\n]", value) if item.strip()]
 
 
+def _too_long(data: dict, field: str, value: str, mode: str) -> str | None:
+    """The profile caps (models.MAX_*) as a clear error, instead of the model cutting the text silently."""
+    if field in LIST_PROFILE_FIELDS:
+        items = _items(value)
+        if any(len(i) > MAX_ITEM_CHARS for i in items):
+            return f"Too long: each item of {field} can be at most {MAX_ITEM_CHARS} characters; shorten it"
+        total = len(items) + (len(data.get(field) or []) if mode == "add" else 0)
+        if mode != "remove" and total > MAX_LIST_ITEMS:
+            return f"Too many items in {field} (max {MAX_LIST_ITEMS}); remove some first"
+    elif field == "goals":
+        combined = f"{data.get('goals') or ''}; {value}" if mode == "add" else value
+        if len(combined) > MAX_GOALS_CHARS:
+            return f"Too long: goals can be at most {MAX_GOALS_CHARS} characters in total; shorten them"
+    return None
+
+
 def _apply_change(data: dict, field: str, value: str, mode: str) -> tuple[str | None, str | None]:
     """Apply one edit to the profile dict in place. Returns (error, note); both None = applied."""
     if field not in UserProfile.model_fields:
         return f"Unknown profile field '{field}' (allowed: {', '.join(UserProfile.model_fields)})", None
+    if error := _too_long(data, field, value, mode):
+        return error, None
     if field in LIST_PROFILE_FIELDS:
         current, items = data[field], _items(value)
         if mode == "set":

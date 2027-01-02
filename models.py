@@ -115,6 +115,33 @@ class UserProfile(BaseModel):
     no_fee_preferred: bool = False
     goals: str = ""  # no longer asked in /start: added in chat
 
+    # Length caps (2027-01-02, prompt-injection hardening): profiles go into scoring prompts, batched with
+    # other people's; a real interest or goal is short, a long hidden instruction doesn't fit. Applied on
+    # every load and save, so older stored profiles are capped too.
+    @field_validator("location", "education_level", mode="before")
+    @classmethod
+    def _cap_short(cls, value):
+        return value[:MAX_SHORT_FIELD].strip() if isinstance(value, str) else value
+
+    @field_validator("goals", mode="before")
+    @classmethod
+    def _cap_goals(cls, value):
+        return value[:MAX_GOALS_CHARS].strip() if isinstance(value, str) else value
+
+    @field_validator("fields_of_interest", "skills", "languages", mode="before")
+    @classmethod
+    def _cap_list(cls, value):
+        if not isinstance(value, list):
+            return value
+        items = [v[:MAX_ITEM_CHARS].strip() if isinstance(v, str) else v for v in value]
+        return [v for v in items if v != ""][:MAX_LIST_ITEMS]
+
+
+MAX_SHORT_FIELD = 100   # location, education level
+MAX_GOALS_CHARS = 500
+MAX_ITEM_CHARS = 80     # one interest / skill / language
+MAX_LIST_ITEMS = 20
+
 
 class MatchResult(BaseModel):
     opportunity_title: str

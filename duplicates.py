@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 import db
 from config import GEMINI_EMBED_MODEL
 from eligibility import AGGREGATORS, SKIP_HOSTS
-from gemini import generate_structured
+from gemini import DATA_RULE, fence, generate_structured
 from semantic import _from_blob, ensure_embeddings
 
 logger = logging.getLogger(__name__)
@@ -38,7 +38,8 @@ worded differently, in another language, or with another title.
 Same: identical prize amounts, dates, organisers, venue or link details, even if the title differs \
 ("Zero to One AI Hackathon" and "SI Hackathon" with the same 48 mln prize pool and the same website).
 Different: another event of the same kind (two different hackathons in the same city), another \
-edition or year, or another programme by the same organiser. If unsure, answer null."""
+edition or year, or another programme by the same organiser. If unsure, answer null.
+""" + DATA_RULE
 
 
 class TwinVerdict(BaseModel):
@@ -70,8 +71,9 @@ def _describe(o: dict) -> str:
 
 
 async def _judge(new: dict, candidates: list[dict]) -> int | None:
-    text = ("NEW POST:\n" + _describe(new) + "\n\n"
-            + "\n\n".join(f"EARLIER POST id={c['id']}:\n{_describe(c)}" for c in candidates))
+    text = ("NEW POST:\n" + fence("NEW POST", _describe(new)) + "\n\n"
+            + "\n\n".join(f"EARLIER POST id={c['id']}:\n" + fence("EARLIER POST", _describe(c))
+                          for c in candidates))
     verdict = await generate_structured(JUDGE_PROMPT, text, TwinVerdict)
     ids = {c["id"] for c in candidates}
     if verdict.same_as in ids:
